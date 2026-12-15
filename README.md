@@ -36,8 +36,8 @@ db/migrations/      SQL for Supabase, with Row-Level Security
 
 ```bash
 cd backend
-pip install -r requirements-dev.txt
-pytest -q
+uv sync --group dev
+uv run pytest -q
 ```
 
 ## Deploy (Vercel)

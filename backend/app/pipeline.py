@@ -97,7 +97,7 @@ def _handle_image(msg: dict, user: dict, deps: Deps, send) -> None:
         del data  # the image is never kept
     except Exception as exc:  # noqa: BLE001
         # Log the error type and our own safe message only: httpx errors include signed media URLs.
-        detail = str(exc) if exc.__class__.__name__ == "MediaError" else ""
+        detail = str(exc) if exc.__class__.__name__ in ("MediaError", "ImportError", "ModuleNotFoundError") else ""
         log.error("media/ocr failed: %s %s", exc.__class__.__name__, detail)
         send(replies.UNREADABLE)
         return

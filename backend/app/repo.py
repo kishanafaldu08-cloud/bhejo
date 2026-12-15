@@ -194,7 +194,7 @@ class SupabaseRepo:
             # Legacy JWT service_role key also goes in Authorization. New sb_secret_ keys
             # go only in the apikey header; Supabase's gateway handles the rest.
             headers["Authorization"] = f"Bearer {service_key}"
-        self.http = client or httpx.Client(timeout=10, headers=headers)
+        self.http = client or httpx.Client(timeout=httpx.Timeout(20, connect=5), headers=headers)
 
     # --- helpers ---
     def _get(self, table, params):
