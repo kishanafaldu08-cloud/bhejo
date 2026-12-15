@@ -1,0 +1,6 @@
+fastapi==0.115.*
+httpx==0.28.*
+pydantic==2.*
+cryptography==44.*
+# OCR (about 230 MB installed; Vercel's Python limit is 500 MB). Pulls in opencv-python and onnxruntime.
+rapidocr-onnxruntime==1.4.*

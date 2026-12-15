@@ -1,0 +1,32 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Real screenshots, voice notes and bills never go into git (privacy)
+fixtures/raw/
+**/raw_screenshots/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.heic
+*.ogg
+*.opus
+*.m4a
+*.mp3
+*.pdf
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Node
+node_modules/
+.next/
+
+# Vercel
+.vercel/
