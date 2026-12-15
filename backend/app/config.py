@@ -58,7 +58,7 @@ def get_settings() -> Settings:
         gemini_model=e("GEMINI_MODEL", "gemini-flash-lite-latest"),
         groq_api_key=e("GROQ_API_KEY", ""),
         supabase_url=e("SUPABASE_URL", ""),
-        supabase_service_role_key=e("SUPABASE_SERVICE_ROLE_KEY", ""),
+        supabase_service_role_key=e("SUPABASE_SECRET_KEY", "") or e("SUPABASE_SERVICE_ROLE_KEY", ""),
         dashboard_url=e("DASHBOARD_URL", "http://localhost:3000"),
         max_inputs_per_day=int(e("MAX_INPUTS_PER_DAY", "60")),
         max_media_bytes=int(e("MAX_MEDIA_BYTES", str(5 * 1024 * 1024))),

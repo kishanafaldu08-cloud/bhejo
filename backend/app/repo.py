@@ -189,9 +189,12 @@ class SupabaseRepo:
 
     def __init__(self, url: str, service_key: str, client: httpx.Client | None = None):
         self.base = url.rstrip("/") + "/rest/v1"
-        self.http = client or httpx.Client(timeout=10, headers={
-            "apikey": service_key, "Authorization": f"Bearer {service_key}",
-            "Content-Type": "application/json"})
+        headers = {"apikey": service_key, "Content-Type": "application/json"}
+        if not service_key.startswith("sb_"):
+            # Legacy JWT service_role key also goes in Authorization. New sb_secret_ keys
+            # go only in the apikey header; Supabase's gateway handles the rest.
+            headers["Authorization"] = f"Bearer {service_key}"
+        self.http = client or httpx.Client(timeout=10, headers=headers)
 
     # --- helpers ---
     def _get(self, table, params):
