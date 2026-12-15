@@ -95,8 +95,10 @@ def _handle_image(msg: dict, user: dict, deps: Deps, send) -> None:
         data, _ctype = deps.messenger.download_media(msg, deps.max_media_bytes)
         lines = deps.ocr(data)
         del data  # the image is never kept
-    except Exception:  # noqa: BLE001
-        log.exception("media/ocr failed")
+    except Exception as exc:  # noqa: BLE001
+        # Log the error type and our own safe message only: httpx errors include signed media URLs.
+        detail = str(exc) if exc.__class__.__name__ == "MediaError" else ""
+        log.error("media/ocr failed: %s %s", exc.__class__.__name__, detail)
         send(replies.UNREADABLE)
         return
     parsed = parse_lines(lines, now=deps.now())

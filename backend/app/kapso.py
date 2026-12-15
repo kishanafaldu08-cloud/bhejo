@@ -53,20 +53,33 @@ class KapsoClient:
             kind = message.get("type")
             media_id = (message.get(kind) or {}).get("id")
             if not media_id:
-                raise ValueError("message has no media")
+                raise MediaError("message has no media")
             # Meta-compatible "get media URL" call; returns a short-lived download_url.
             meta_url = f"{self.api_base}/{media_id}"
             meta = self.http.get(meta_url, headers=self._auth(meta_url),
                                  params={"phone_number_id": self.phone_number_id})
-            meta.raise_for_status()
+            if meta.status_code >= 400:
+                raise MediaError(f"media lookup failed with HTTP {meta.status_code}")
             j = meta.json()
             url = j.get("download_url") or j.get("url")
-        with self.http.stream("GET", url, headers=self._auth(url)) as r:
-            r.raise_for_status()
-            ctype = r.headers.get("content-type", data.get("content_type", "application/octet-stream"))
-            buf = bytearray()
-            for chunk in r.iter_bytes():
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
-                    raise ValueError("media too large")
-        return bytes(buf), ctype.split(";")[0]
+        # Kapso redirects to its file storage. Follow redirects by hand so our API key is only
+        # ever sent to kapso.ai and never forwarded to the storage host.
+        for _ in range(4):
+            with self.http.stream("GET", url, headers=self._auth(url)) as r:
+                if r.is_redirect:
+                    url = str(r.url.join(r.headers["location"]))
+                    continue
+                if r.status_code >= 400:
+                    raise MediaError(f"media download failed with HTTP {r.status_code}")
+                ctype = r.headers.get("content-type", data.get("content_type", "application/octet-stream"))
+                buf = bytearray()
+                for chunk in r.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise MediaError("media too large")
+                return bytes(buf), ctype.split(";")[0]
+        raise MediaError("too many redirects")
+
+
+class MediaError(Exception):
+    """Raised with a message that never contains URLs or tokens, so it is safe to log."""

@@ -37,6 +37,14 @@ def get_deps() -> Deps:
     return _deps
 
 
+def _where(exc: BaseException) -> str:
+    """File and line of the error, without the message (which may contain URLs or data)."""
+    tb = exc.__traceback__
+    while tb and tb.tb_next:
+        tb = tb.tb_next
+    return f"{tb.tb_frame.f_code.co_filename.rsplit('/', 1)[-1]}:{tb.tb_lineno}" if tb else "?"
+
+
 @app.get("/health")
 def health():
     return {"ok": True}
@@ -82,6 +90,7 @@ async def kapso_webhook(request: Request):
     for msg in _messages(payload):
         try:
             handle_message(msg, deps)
-        except Exception:  # noqa: BLE001  never log message content
-            log.exception("failed to handle message id=%s type=%s", msg.get("id"), msg.get("type"))
+        except Exception as exc:  # noqa: BLE001  never log message content or URLs
+            log.error("failed to handle message type=%s error=%s at %s", msg.get("type"),
+                      exc.__class__.__name__, _where(exc))
     return {"ok": True}
