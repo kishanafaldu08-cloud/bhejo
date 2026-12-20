@@ -102,6 +102,7 @@ class Repo(Protocol):
     def get_phone_enc(self, user_id: str) -> str | None: ...
     def create_invite(self, group_id: str, phone_hmac: str, invited_by: str, phone_enc: str | None = None) -> None: ...
     def list_invites(self, group_id: str) -> list[dict]: ...
+    def mark_invite_notified(self, invite_id: str, at: datetime) -> None: ...
     def pending_invite(self, phone_hmac: str) -> dict | None: ...
     def delete_invite(self, invite_id: str) -> None: ...
     # dashboard login
@@ -309,6 +310,10 @@ class MemoryRepo:
         self.invites[iid] = {"id": iid, "group_id": group_id, "phone_hmac": phone_hmac, "phone_enc": phone_enc,
                              "invited_by": invited_by, "created_at": _now(),
                              "expires_at": _now() + timedelta(days=7)}
+
+    def mark_invite_notified(self, invite_id, at):
+        if invite_id in self.invites:
+            self.invites[invite_id]["notified_at"] = at
 
     def list_invites(self, group_id):
         return sorted((v for v in self.invites.values() if v["group_id"] == group_id and v["expires_at"] > _now()),
@@ -576,6 +581,12 @@ class SupabaseRepo:
             row["phone_enc"] = phone_enc
         self._post("group_invites", row, prefer="return=minimal,resolution=merge-duplicates",
                    params={"on_conflict": "group_id,phone_hmac"})
+
+    def mark_invite_notified(self, invite_id, at):
+        try:
+            self._patch("group_invites", {"id": f"eq.{invite_id}"}, {"notified_at": at.isoformat()})
+        except httpx.HTTPStatusError:
+            logging.getLogger("bhejo").error("migration 0005 missing: group_invites.notified_at")
 
     def list_invites(self, group_id):
         return self._get("group_invites", {"group_id": f"eq.{group_id}", "expires_at": f"gt.{_now().isoformat()}",

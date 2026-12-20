@@ -182,11 +182,23 @@ def family_created(name: str) -> str:
     return f"Created *{name}*. Invite people with *family invite +91XXXXXXXXXX*."
 
 
-def family_invited(sent: bool) -> str:
+def family_invited(sent: bool, tried: bool = False) -> str:
     if sent:
-        return "Invite sent. Nothing is shared until they reply *join*."
-    return ("Invite saved. Ask them to message Bhejo and reply *join*. "
+        return "Invite sent on WhatsApp. Nothing is shared until they reply *join*."
+    if tried:
+        return ("Invite saved. WhatsApp only lets Bhejo message people who wrote to it in the last 24 hours, "
+                "so ask them to send Bhejo any message (even *hi*). Bhejo will show them the invite and they "
+                "reply *join*.")
+    return ("Invite saved. Ask them to message Bhejo; Bhejo will show them the invite and they reply *join*. "
             "Nothing is shared until they do.")
+
+
+FAMILY_DECLINED = "Invite declined. Nobody was told; your expenses stay private."
+
+
+def family_invite_reminder(group: str, inviter_hint: str) -> str:
+    return (f"👪 You've been invited to the family group *{group}* by {inviter_hint}.\n"
+            "Reply *join* to accept, or *family decline* to ignore it. Your expenses stay private unless you share them.")
 
 
 def family_invite_message(inviter_hint: str, group: str) -> str:

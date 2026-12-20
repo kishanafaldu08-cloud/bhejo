@@ -327,3 +327,75 @@ def test_spoken_amounts(text, amount, label):
 def test_typed_decimals_stay_decimals():
     assert _pt("7.50 parking").entries[0].amount_paise == 750
     assert _pt("12.50 paise candy", spoken=True).entries[0].amount_paise == 1250
+
+
+# --- invite reminders (WhatsApp won't deliver a cold invite outside the 24h window) ------
+def test_invitee_is_told_on_next_message_when_invite_could_not_be_sent():
+    import os
+    from datetime import datetime, timedelta
+    from app.parsing.common import IST
+    from app.pipeline import Deps, handle_message
+    from app.repo import MemoryRepo
+
+    clock = {"t": datetime(2026, 12, 20, 15, 0, tzinfo=IST)}
+
+    class FlakyMsgr:
+        def __init__(self):
+            self.sent, self.block = [], set()
+
+        def send_text(self, to, body):
+            if to in self.block:
+                raise RuntimeError("422 outside 24h window")
+            self.sent.append((to, body))
+
+    msgr = FlakyMsgr()
+    deps = Deps(repo=MemoryRepo(), messenger=msgr, master_key=os.urandom(32), hmac_key=os.urandom(32),
+                ocr=lambda b: [], now=lambda: clock["t"])
+    n = [0]
+
+    def say(phone, body):
+        n[0] += 1
+        before = len(msgr.sent)
+        handle_message({"from": phone, "type": "text", "id": f"m{n[0]}", "text": {"body": body}}, deps)
+        return [b for to, b in msgr.sent[before:] if to == phone]
+
+    A, B = "919900000011", "919099175927"
+    for p in (A, B):
+        say(p, "hi"); say(p, "yes")
+    say(A, "family create Us")
+    msgr.block.add(B)                       # B last wrote long ago: WhatsApp refuses the invite
+    out = say(A, "family invite 9099175927")
+    assert "24 hours" in out[0]
+    msgr.block.clear()
+
+    out = say(B, "50 chai")                 # B writes to Bhejo: the expense is saved AND the invite is shown
+    assert "50" in out[0] and "invited" in out[1] and "*Us*" in out[1]
+    assert len(say(B, "20 biscuit")) == 1    # not repeated on every message
+    clock["t"] += timedelta(hours=13)
+    assert any("invited" in m for m in say(B, "10 toffee"))   # reminded again later
+
+    assert say(B, "join")[0].startswith("You joined *Us*")
+    assert len(say(B, "30 doodh")) == 1      # no reminders once joined
+
+
+def test_decline_removes_invite():
+    import os
+    from datetime import datetime
+    from app.parsing.common import IST
+    from app.pipeline import Deps, handle_message
+    from app.repo import MemoryRepo
+
+    class M:
+        sent = []
+
+        def send_text(self, to, body):
+            self.sent.append((to, body))
+
+    deps = Deps(repo=MemoryRepo(), messenger=M(), master_key=os.urandom(32), hmac_key=os.urandom(32),
+                ocr=lambda b: [], now=lambda: datetime(2026, 12, 20, 15, 0, tzinfo=IST))
+    for i, (p, b) in enumerate([("911", "hi"), ("911", "yes"), ("912", "hi"), ("912", "yes"),
+                                ("911", "family create Us"), ("911", "family invite +912000000000"),
+                                ("912", "family decline")]):
+        handle_message({"from": p.ljust(12, "0"), "type": "text", "id": f"d{i}", "text": {"body": b}}, deps)
+    assert deps.messenger.sent[-1][1].startswith("Invite declined")
+    assert not deps.repo.invites

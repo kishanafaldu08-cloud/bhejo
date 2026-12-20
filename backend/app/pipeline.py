@@ -112,8 +112,10 @@ def handle_message(msg: dict, deps: Deps) -> None:
             deps.repo.set_consent(user["id"])
             deps.repo.audit(user["id"], "consent")
             extra = ""
-            if deps.repo.pending_invite(phone_hash(deps, phone)):
+            inv = deps.repo.pending_invite(phone_hash(deps, phone))
+            if inv:
                 extra = "\n\nYou also have a family invite waiting: reply *join* to accept."
+                deps.repo.mark_invite_notified(inv["id"], deps.now())
             send(replies.CONSENT_THANKS + extra)
         else:
             send(replies.WELCOME if is_new else replies.NEED_CONSENT)
@@ -132,8 +134,38 @@ def handle_message(msg: dict, deps: Deps) -> None:
         send(_handle_audio(msg, user, deps))
     elif kind == "text":
         _handle_text(text, msg, user, phone, deps, send)
+        if compact(text) in ("join", "familydecline", "decline") or text.lower().startswith("family"):
+            return
     else:
         send(replies.UNSUPPORTED_FILE)
+    _remind_invite(user, phone, deps, send)
+
+
+INVITE_REMIND_EVERY = timedelta(hours=12)
+
+
+def _remind_invite(user: dict, phone: str, deps: Deps, send) -> None:
+    """If someone invited this person to a family group, tell them on their next message,
+    at most every 12 hours, until they join or decline."""
+    try:
+        if deps.repo.active_group(user["id"]):
+            return
+        inv = deps.repo.pending_invite(phone_hash(deps, phone))
+        if not inv:
+            return
+        last = inv.get("notified_at")
+        if isinstance(last, str):
+            last = datetime.fromisoformat(last.replace("Z", "+00:00"))
+        if last and deps.now() - last < INVITE_REMIND_EVERY:
+            return
+        group = deps.repo.get_group(inv["group_id"])
+        if not group:
+            return
+        hint = member_label(deps, inv["invited_by"], user["id"])
+        send(replies.family_invite_reminder(group_name(deps, group), hint))
+        deps.repo.mark_invite_notified(inv["id"], deps.now())
+    except Exception as exc:  # noqa: BLE001  a reminder must never break the main reply
+        log.warning("invite reminder failed: %s", exc.__class__.__name__)
 
 
 # ---------------- screenshots and bills ----------------
@@ -396,7 +428,7 @@ def _handle_text(text: str, msg: dict, user: dict, phone: str, deps: Deps, send)
     if c in ("export", "download", "csv", "excel"):
         send(replies.export_link(make_login_link(deps, uid)))
         return
-    if low.startswith("family") or c in ("join", "ghar", "share"):
+    if low.startswith("family") or c in ("join", "ghar", "share", "decline"):
         send(_family(low, user, phone, deps))
         return
     is_option = c.isdigit() and 1 <= int(c) <= len(QUESTION_OPTIONS)
@@ -548,15 +580,28 @@ def _family(low: str, user: dict, phone: str, deps: Deps) -> str:
         repo.create_invite(g["id"], invitee_hash, uid,
                            crypto.encrypt_field(dek_for(deps, uid), number, "group_invites.phone"))
         repo.audit(uid, "group_invite")
-        sent = False
-        if repo.get_user_by_phone_hmac(invitee_hash):  # they've talked to Bhejo, so a message can reach them
+        sent = tried = False
+        if repo.get_user_by_phone_hmac(invitee_hash):  # they've talked to Bhejo, so a message may reach them
+            tried = True
             try:
                 deps.messenger.send_text(number, replies.family_invite_message(
                     f"••{normalize_phone(phone)[-4:]}", group_name(deps, g)))
                 sent = True
             except Exception as exc:  # noqa: BLE001
                 log.warning("invite message failed: %s", exc.__class__.__name__)
-        return replies.family_invited(sent)
+        if sent:
+            inv = repo.pending_invite(invitee_hash)
+            if inv:
+                repo.mark_invite_notified(inv["id"], deps.now())
+        return replies.family_invited(sent, tried)
+
+    if sub == "decline":
+        inv = repo.pending_invite(phone_hash(deps, phone))
+        if not inv:
+            return replies.FAMILY_NO_INVITE
+        repo.delete_invite(inv["id"])
+        repo.audit(uid, "group_decline")
+        return replies.FAMILY_DECLINED
 
     if sub == "join":
         inv = repo.pending_invite(phone_hash(deps, phone))

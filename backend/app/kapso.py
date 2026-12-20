@@ -6,6 +6,8 @@ import hashlib
 import hmac
 from typing import Protocol
 
+import logging
+
 import httpx
 
 
@@ -18,6 +20,9 @@ def verify_signature(raw_body: bytes, signature: str | None, secret: str) -> boo
     if sig.startswith("sha256="):
         sig = sig[len("sha256="):]
     return hmac.compare_digest(expected, sig.lower())
+
+
+log = logging.getLogger("bhejo")
 
 
 class Messenger(Protocol):
@@ -41,6 +46,14 @@ class KapsoClient:
         url = f"{self.api_base}/{self.phone_number_id}/messages"
         r = self.http.post(url, headers=self._auth(url), json={
             "messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": body}})
+        if r.status_code >= 400:
+            code = ""
+            try:  # Meta-style error: {"error": {"code": 131047, ...}}; only the number is logged
+                err = r.json().get("error") or {}
+                code = str(err.get("code") or err.get("error_subcode") or "")
+            except ValueError:
+                pass
+            log.warning("send failed: HTTP %s code %s", r.status_code, code or "-")
         r.raise_for_status()
 
     def download_media(self, message: dict, max_bytes: int) -> tuple[bytes, str]:
