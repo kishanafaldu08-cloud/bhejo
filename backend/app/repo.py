@@ -535,8 +535,9 @@ class SupabaseRepo:
     def remove_member(self, group_id, user_id):
         self._delete("group_members", {"group_id": f"eq.{group_id}", "user_id": f"eq.{user_id}"})
         self._patch("expenses", {"user_id": f"eq.{user_id}", "group_id": f"eq.{group_id}"}, {"group_id": None})
-        self._patch("users", {"id": f"eq.{user_id}", "auto_share_group_id": f"eq.{group_id}"},
-                    {"auto_share_group_id": None})
+        if self._has_autoshare:
+            self._patch("users", {"id": f"eq.{user_id}", "auto_share_group_id": f"eq.{group_id}"},
+                        {"auto_share_group_id": None})
         if not self._get("group_members", {"group_id": f"eq.{group_id}", "select": "user_id", "limit": "1"}):
             self._delete("groups", {"id": f"eq.{group_id}"})
 
@@ -568,8 +569,15 @@ class SupabaseRepo:
                    prefer="return=minimal,resolution=merge-duplicates", params={"on_conflict": "group_id,phone_hmac"})
 
     def pending_invite(self, phone_hmac):
-        rows = self._get("group_invites", {"phone_hmac": f"eq.{phone_hmac}", "expires_at": f"gt.{_now().isoformat()}",
-                                           "order": "created_at.desc", "limit": "1"})
+        try:
+            rows = self._get("group_invites", {"phone_hmac": f"eq.{phone_hmac}",
+                                               "expires_at": f"gt.{_now().isoformat()}",
+                                               "order": "created_at.desc", "limit": "1"})
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (400, 404) and "group_invites" in exc.response.text:
+                logging.getLogger("bhejo").error("migration 0003 missing: group_invites")
+                return None  # no invites table yet means no invites
+            raise
         return rows[0] if rows else None
 
     def delete_invite(self, invite_id):

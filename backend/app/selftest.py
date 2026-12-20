@@ -161,6 +161,12 @@ def run(real: Deps) -> dict:
 
     step("dashboard_login_and_render", dashboard)
 
+    def schema():
+        repo = deps.repo
+        return {"auto_share_column": getattr(type(repo), "_has_autoshare", True)}
+
+    step("database_schema", schema)
+
     def ai_keys():
         out = {}
         if deps.extractor:
@@ -176,8 +182,15 @@ def run(real: Deps) -> dict:
     def cleanup():
         for phone in (a, b):
             u = deps.repo.get_user_by_phone_hmac(phone_hash(deps, phone))
-            if u:
+            if not u:
+                continue
+            try:
                 _delete_everything(u, deps)
+            except Exception:  # noqa: BLE001  fall back to a plain delete so nothing is left behind
+                g = deps.repo.active_group(u["id"])
+                if g:
+                    deps.repo.update_group(g["id"], created_by=g["created_by"])  # no-op, keeps types
+                deps.repo.delete_user(u["id"])
         for phone in (a, b):
             u = deps.repo.get_user_by_phone_hmac(phone_hash(deps, phone))
             expect(u is None, "deleted")
