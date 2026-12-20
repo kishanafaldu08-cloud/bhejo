@@ -5,12 +5,14 @@ come from our own origin."""
 
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import hmac
 import html
 import io
 import json
+import re
 import secrets
 import time
 from collections import defaultdict
@@ -24,10 +26,12 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from . import crypto
 from .categorize import CATEGORIES
 from .parsing.common import IST
-from .pipeline import Deps, dek_for, group_name, member_label, month_bounds, totals
+from .pipeline import (Deps, _family, _leave_group, dek_for, group_name, member_label, month_bounds, phone_hash,
+                       totals)
 from .replies import inr
 
 COOKIE = "bhejo_session"
+FLASH = "bhejo_flash"
 SESSION_SECONDS = 7 * 24 * 3600
 
 _CSP = ("default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; "
@@ -204,6 +208,82 @@ def build_router(get_deps: Callable[[], Deps], get_secret: Callable[[], bytes]) 
         deps.repo.audit(uid, "export")
         headers = {**SECURITY_HEADERS, "Content-Disposition": 'attachment; filename="bhejo-expenses.csv"'}
         return Response(buf.getvalue(), media_type="text/csv; charset=utf-8", headers=headers)
+
+    # ---------- family ----------
+    def flash_set(resp, text: str):
+        raw = base64.urlsafe_b64encode(text[:600].encode()).decode()
+        mac = hmac.new(get_secret(), b"flash." + raw.encode(), hashlib.sha256).hexdigest()[:32]
+        resp.set_cookie(FLASH, f"{raw}.{mac}", max_age=60, httponly=True, samesite="lax", path="/app",
+                        secure=True)
+        return resp
+
+    def flash_get(request: Request) -> str:
+        raw, _, mac = request.cookies.get(FLASH, "").partition(".")
+        good = hmac.new(get_secret(), b"flash." + raw.encode(), hashlib.sha256).hexdigest()[:32]
+        if not raw or not hmac.compare_digest(good, mac):
+            return ""
+        try:
+            return base64.urlsafe_b64decode(raw.encode()).decode()
+        except ValueError:
+            return ""
+
+    def family_user(request: Request):
+        uid = session_user(request)
+        if not uid:
+            return None, None, ""
+        deps = get_deps()
+        user = deps.repo.get_user(uid)
+        phone = _user_phone(deps, uid)
+        return deps, user, phone
+
+    def done(text: str):
+        return flash_set(RedirectResponse("/app/family", status_code=303, headers=SECURITY_HEADERS), text)
+
+    @r.get("/app/family")
+    def family_page(request: Request):
+        deps, user, phone = family_user(request)
+        if not user:
+            return page(_message("Please sign in", "Send <b>dashboard</b> to Bhejo on WhatsApp for a sign-in link."),
+                        status=401)
+        resp = page(_render_family(deps, user, phone, flash_get(request)), "Family · Bhejo", script=_JS)
+        resp.delete_cookie(FLASH, path="/app")
+        return resp
+
+    @r.post("/app/family/{action}")
+    def family_action(request: Request, action: str, name: str = Form(""), phone_in: str = Form("", alias="phone"),
+                      member: str = Form(""), invite: str = Form("")):
+        deps, user, phone = family_user(request)
+        if not user or not same_origin(request):
+            return Response(status_code=403)
+        uid = user["id"]
+        g = deps.repo.active_group(uid)
+        if action == "create":
+            clean = " ".join(re.findall(r"[\w'&.-]+", name))[:40]
+            return done(_family(f"family create {clean}", user, phone, deps))
+        if action == "invite":
+            digits = re.sub(r"\D", "", phone_in)
+            return done(_family(f"family invite {digits}", user, phone, deps))
+        if action == "join":
+            return done(_family("join", user, phone, deps))
+        if action in ("auto-on", "auto-off"):
+            return done(_family(f"family auto {'on' if action == 'auto-on' else 'off'}", user, phone, deps))
+        if action == "leave":
+            return done(_family("family leave", user, phone, deps))
+        if not g or g.get("created_by") != uid:
+            return done("Only the person who created the group can do that.")
+        if action == "cancel-invite":
+            if any(i["id"] == invite for i in deps.repo.list_invites(g["id"])):
+                deps.repo.delete_invite(invite)
+                deps.repo.audit(uid, "group_invite_cancel")
+                return done("Invite cancelled.")
+            return done("That invite has already gone.")
+        if action == "remove":
+            if member == uid or member not in {m["user_id"] for m in deps.repo.group_members(g["id"])}:
+                return done("That person isn't in your group.")
+            _leave_group(g, member, deps)
+            deps.repo.audit(uid, "group_remove_member")
+            return done("Removed from the group. Their expenses are private again.")
+        return Response(status_code=404)
 
     return r
 
@@ -580,6 +660,7 @@ def _render_dashboard(deps: Deps, uid: str, m: str, scope: str, cat: str = "", d
   <div class="tools">
     <span class="upd" id="upd" aria-live="polite">Updated just now</span>
     <a class="btn" id="refresh" href="{esc(back)}" title="Refresh (R)"><span class="spin">↻</span> Refresh</a>
+    <a class="btn ghost" href="/app/family">👪 Family</a>
     <a class="btn ghost" href="/app/export.csv">⬇ Export CSV</a>
     <form method="post" action="/logout"><button class="btn ghost" type="submit">Sign out</button></form>
   </div>
@@ -791,5 +872,221 @@ background:var(--g);color:#fff;font:600 15px Inter,system-ui,sans-serif;cursor:p
 .it{grid-template-columns:40px minmax(0,1fr) auto 32px;row-gap:8px}.it-c{grid-column:2/4;grid-row:2}.it-x{grid-row:1;grid-column:4}
 .it-a{grid-column:3;grid-row:1}.search{min-width:0;width:100%;margin-left:0}.tools{margin-left:0;width:100%}.upd{display:none}
 .bar{padding:10px 16px}main{padding:16px}.day-h{top:0;position:static}}
+/* family page */
+.flash{background:#E9F6EF;border:1px solid #BFE3D0;color:#0F4F3E;border-radius:14px;padding:12px 16px;font-size:14.5px}
+.fam-hero{align-items:center}.small-big{font-size:clamp(30px,4vw,44px)}.fam-hero .cmp{max-width:520px;line-height:1.55}
+.eyebrow.dark{color:var(--g2)}
+.create{display:flex;flex-direction:column;gap:10px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.16);
+border-radius:18px;padding:20px;position:relative;z-index:1}.create label{font-size:13px;color:#DCEBE4;font-weight:600}
+.create input{height:46px;border-radius:12px;border:0;padding:0 14px;font:inherit;font-size:16px}
+.btn.sa{background:var(--sa);border-color:var(--sa);color:var(--g);height:46px;justify-content:center}
+.step{width:30px;height:30px;border-radius:50%;background:var(--g);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;margin-bottom:10px}
+.how h2{margin-bottom:4px}.how p{margin:0}
+.grid2{display:grid;grid-template-columns:1.2fr 1fr;gap:18px}
+.mem{display:grid;grid-template-columns:44px 1fr auto;gap:12px;align-items:center;padding:12px 0;border-top:1px solid #F1EEE6}
+.mem:first-of-type{border-top:0}.mem-n{font-weight:600;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.big-av{width:44px;height:44px;border-radius:14px;font-size:14px}.mem.pending .big-av{background:#FFF1DF}
+.badge{font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;background:#EAF3EE;color:var(--g2)}
+.badge.you{background:var(--g);color:#fff}.badge.wait{background:#FFF1DF;color:#A15C12}
+.btn.sm{height:32px;padding:0 12px;font-size:13px}
+.addnum label{font-weight:600;font-size:14px;display:block;margin-bottom:8px}
+.phone-in{display:flex;align-items:center;border:1px solid var(--line);border-radius:999px;background:#fff;padding:4px 4px 4px 14px;gap:8px}
+.phone-in:focus-within{border-color:var(--g2);box-shadow:0 0 0 3px rgba(15,110,85,.12)}
+.phone-in span{font-weight:600;color:var(--mut)}.phone-in input{flex:1;min-width:0;border:0;outline:0;font:inherit;font-size:16px;height:40px;background:none}
+.addnum p{margin:10px 2px 0;line-height:1.5}
+.toggle-f{display:flex;gap:14px;align-items:center;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.16);
+border-radius:18px;padding:16px 18px;position:relative;z-index:1;margin:0}.toggle-f .muted{color:#BFD8CD}.toggle-f b{color:#fff}
+.toggle{flex:none;width:52px;height:30px;border-radius:999px;border:0;background:rgba(255,255,255,.25);position:relative;cursor:pointer;padding:0}
+.toggle i{position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:.2s}
+.toggle.on{background:var(--sa)}.toggle.on i{left:25px}
+.pill.link{text-decoration:none;color:#fff;background:rgba(242,166,90,.25);border-color:rgba(242,166,90,.5)}
+.leave{margin-top:22px;padding-top:16px;border-top:1px dashed var(--line)}
+details.confirm summary{cursor:pointer;color:#B33A2B;font-size:14px;font-weight:600}
+.btn.danger-btn{background:#B33A2B;border-color:#B33A2B}
+.invite-card{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;background:#FFF6EA;border-color:#EDC9A0}
+.invite-card h2{margin:4px 0}.invite-card p{margin:0}
+@media (max-width:820px){.grid2{grid-template-columns:1fr}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 """
+
+
+# ---------------------------------------------------------------- family page
+def _user_phone(deps: Deps, uid: str) -> str:
+    enc = deps.repo.get_phone_enc(uid)
+    try:
+        return (crypto.decrypt_field(dek_for(deps, uid), enc, "users.phone") or "") if enc else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _fmt_phone(n: str) -> str:
+    n = re.sub(r"\D", "", n or "")
+    if len(n) == 12 and n.startswith("91"):
+        return f"+91 {n[2:7]} {n[7:]}"
+    return f"+{n}" if n else "—"
+
+
+def _wa_html(text: str) -> str:
+    """A WhatsApp-style reply (*bold*, new lines) as safe HTML."""
+    t = html.escape(text)
+    t = re.sub(r"\*([^*\n]+)\*", r"<b>\1</b>", t)
+    return t.replace("\n", "<br>")
+
+
+def _simple_bar(active: str) -> str:
+    tabs = "".join(f'<a class="{"on" if k == active else ""}" href="{u}">{lbl}</a>'
+                   for k, u, lbl in (("home", "/app", "Overview"), ("family", "/app/family", "👪 Family")))
+    return f"""
+<header class="bar">
+  <a class="brand" href="/app" style="text-decoration:none"><span class="logo">B</span><span class="bn">Bhejo</span></a>
+  <div class="seg">{tabs}</div>
+  <div class="tools">
+    <form method="post" action="/logout"><button class="btn ghost" type="submit">Sign out</button></form>
+  </div>
+</header>"""
+
+
+def _render_family(deps: Deps, user: dict, phone: str, flash: str) -> str:
+    esc = html.escape
+    uid = user["id"]
+    repo = deps.repo
+    g = repo.active_group(uid)
+    note = f'<div class="flash" role="status">{_wa_html(flash)}</div>' if flash else ""
+
+    if not g:
+        inv = repo.pending_invite(phone_hash(deps, phone)) if phone else None
+        invite_card = ""
+        if inv:
+            grp = repo.get_group(inv["group_id"])
+            gname = esc(group_name(deps, grp)) if grp else "a family group"
+            invite_card = f"""
+<section class="card invite-card">
+  <div><div class="eyebrow dark">You've been invited</div><h2>Join {gname}</h2>
+  <p class="muted">Your expenses stay private. You choose what to share.</p></div>
+  <form method="post" action="/app/family/join"><button class="btn" type="submit">Join {gname}</button></form>
+</section>"""
+        return f"""{_simple_bar("family")}
+<main class="fam">
+  {note}{invite_card}
+  <section class="hero fam-hero">
+    <div class="hero-l">
+      <div class="eyebrow">Family</div>
+      <div class="big small-big">Track the ghar's spending together</div>
+      <p class="cmp">Make a group, add your family's WhatsApp numbers, and see shared expenses in one place.
+      Everyone's expenses stay private until they choose to share.</p>
+    </div>
+    <form class="create" method="post" action="/app/family/create">
+      <label for="gname">Group name</label>
+      <input id="gname" name="name" maxlength="40" placeholder="e.g. Sharma Ghar" required>
+      <button class="btn sa" type="submit">Create group</button>
+    </form>
+  </section>
+  <section class="grid3 how">
+    <div class="card"><div class="step">1</div><h2>Create</h2><p class="muted">Name your group. You'll be its owner.</p></div>
+    <div class="card"><div class="step">2</div><h2>Add numbers</h2><p class="muted">Add family members' WhatsApp numbers here. They reply <b>join</b> to Bhejo.</p></div>
+    <div class="card"><div class="step">3</div><h2>Share</h2><p class="muted">Reply <b>ghar</b> after an expense, or turn on auto-share. See it all under the family view.</p></div>
+  </section>
+</main>"""
+
+    owner = g.get("created_by") == uid
+    gname = esc(group_name(deps, g))
+    members = repo.group_members(g["id"])
+    invites = repo.list_invites(g["id"]) if owner else []
+    auto_on = user.get("auto_share_group_id") == g["id"]
+
+    def member_row(mrow) -> str:
+        mu = mrow["user_id"]
+        num = phone if mu == uid else _user_phone(deps, mu)
+        is_owner = g.get("created_by") == mu
+        joined = mrow.get("joined_at")
+        if isinstance(joined, str):
+            try:
+                joined = datetime.fromisoformat(joined.replace("Z", "+00:00"))
+            except ValueError:
+                joined = None
+        since = f"Joined {joined.astimezone(IST).strftime('%-d %b %Y')}" if joined else ""
+        badges = ('<span class="badge you">You</span>' if mu == uid else "") + \
+                 ('<span class="badge">Owner</span>' if is_owner else "")
+        remove = ""
+        if owner and mu != uid:
+            remove = (f'<details class="more"><summary aria-label="Member actions">⋯</summary><div class="menu">'
+                      f'<form method="post" action="/app/family/remove"><input type="hidden" name="member" value="{esc(mu)}">'
+                      f'<button type="submit" class="danger">Remove from group</button></form></div></details>')
+        return (f'<div class="mem"><span class="av big-av">{"⭐" if is_owner else "👤"}</span>'
+                f'<div><div class="mem-n">{esc(_fmt_phone(num))} {badges}</div><div class="muted small">{esc(since)}</div></div>'
+                f'<div class="it-x">{remove}</div></div>')
+
+    def invite_row(inv) -> str:
+        num = ""
+        if inv.get("phone_enc"):
+            try:
+                num = crypto.decrypt_field(dek_for(deps, inv["invited_by"]), inv["phone_enc"], "group_invites.phone") or ""
+            except Exception:  # noqa: BLE001
+                num = ""
+        exp = inv.get("expires_at")
+        if isinstance(exp, str):
+            try:
+                exp = datetime.fromisoformat(exp.replace("Z", "+00:00"))
+            except ValueError:
+                exp = None
+        left = ""
+        if exp:
+            days = max(0, (exp - deps.now()).days)
+            left = "Expires today" if days == 0 else f"Expires in {days} day{'s' if days != 1 else ''}"
+        return (f'<div class="mem pending"><span class="av big-av">⏳</span>'
+                f'<div><div class="mem-n">{esc(_fmt_phone(num) if num else "Invited number")} '
+                f'<span class="badge wait">Waiting for “join”</span></div><div class="muted small">{esc(left)}</div></div>'
+                f'<form method="post" action="/app/family/cancel-invite"><input type="hidden" name="invite" value="{esc(inv["id"])}">'
+                f'<button class="btn ghost sm" type="submit">Cancel</button></form></div>')
+
+    add_form = ""
+    if owner:
+        add_form = """
+<form class="addnum" method="post" action="/app/family/invite">
+  <label for="ph">Add a family member's WhatsApp number</label>
+  <div class="phone-in"><span>+91</span><input id="ph" name="phone" inputmode="tel" autocomplete="off"
+    placeholder="98765 43210" pattern="[0-9+ ]{10,16}" required><button class="btn" type="submit">Add</button></div>
+  <p class="muted small">If they've used Bhejo before, they get an invite on WhatsApp right away. If not, ask them to
+  message Bhejo and reply <b>join</b>. The invite lasts 7 days.</p>
+</form>"""
+    else:
+        add_form = '<p class="muted small">Only the group owner can add numbers.</p>'
+
+    toggle = (f'<form method="post" action="/app/family/{"auto-off" if auto_on else "auto-on"}" class="toggle-f">'
+              f'<button type="submit" class="toggle {"on" if auto_on else ""}" role="switch" aria-checked="{"true" if auto_on else "false"}">'
+              f'<i></i></button><div><b>Share my new expenses automatically</b><div class="muted small">'
+              f'{"On: everything you add is shared with " + gname + "." if auto_on else "Off: reply <b>ghar</b> on WhatsApp to share one expense."}'
+              f'</div></div></form>')
+
+    return f"""{_simple_bar("family")}
+<main class="fam">
+  {note}
+  <section class="hero fam-hero">
+    <div class="hero-l">
+      <div class="eyebrow">Your family group</div>
+      <div class="big small-big">{gname}</div>
+      <p class="cmp">{len(members)} member{'s' if len(members) != 1 else ''}{f' · {len(invites)} invite' + ('s' if len(invites) != 1 else '') + ' waiting' if invites else ''}
+      · {'You own this group' if owner else 'You are a member'}</p>
+      <div class="pills"><a class="pill link" href="/app?scope=family">See family spending →</a></div>
+    </div>
+    <div class="fam-toggle">{toggle}</div>
+  </section>
+  <div class="grid2">
+    <section class="card">
+      <div class="card-h"><h2>Members</h2></div>
+      {''.join(member_row(m) for m in members)}
+      {''.join(invite_row(i) for i in invites)}
+    </section>
+    <section class="card">
+      <div class="card-h"><h2>{'Add a number' if owner else 'Adding people'}</h2></div>
+      {add_form}
+      <div class="leave">
+        <details class="confirm"><summary>Leave {gname}</summary>
+          <p class="muted small">Your shared expenses become private again.{' Another member becomes the owner.' if owner and len(members) > 1 else ''}</p>
+          <form method="post" action="/app/family/leave"><button class="btn danger-btn" type="submit">Yes, leave the group</button></form>
+        </details>
+      </div>
+    </section>
+  </div>
+  <footer class="foot">👪 Members only see expenses that are shared. Numbers are stored encrypted.</footer>
+</main>"""

@@ -100,7 +100,8 @@ class Repo(Protocol):
     def get_group(self, group_id: str) -> dict | None: ...
     def update_group(self, group_id: str, **fields) -> None: ...
     def get_phone_enc(self, user_id: str) -> str | None: ...
-    def create_invite(self, group_id: str, phone_hmac: str, invited_by: str) -> None: ...
+    def create_invite(self, group_id: str, phone_hmac: str, invited_by: str, phone_enc: str | None = None) -> None: ...
+    def list_invites(self, group_id: str) -> list[dict]: ...
     def pending_invite(self, phone_hmac: str) -> dict | None: ...
     def delete_invite(self, invite_id: str) -> None: ...
     # dashboard login
@@ -300,13 +301,18 @@ class MemoryRepo:
         u = self.users.get(user_id)
         return u.get("phone_enc") if u else None
 
-    def create_invite(self, group_id, phone_hmac, invited_by):
+    def create_invite(self, group_id, phone_hmac, invited_by, phone_enc=None):
         for k, v in list(self.invites.items()):
             if v["group_id"] == group_id and v["phone_hmac"] == phone_hmac:
                 self.invites.pop(k)
         iid = _new_id()
-        self.invites[iid] = {"id": iid, "group_id": group_id, "phone_hmac": phone_hmac,
-                             "invited_by": invited_by, "expires_at": _now() + timedelta(days=7)}
+        self.invites[iid] = {"id": iid, "group_id": group_id, "phone_hmac": phone_hmac, "phone_enc": phone_enc,
+                             "invited_by": invited_by, "created_at": _now(),
+                             "expires_at": _now() + timedelta(days=7)}
+
+    def list_invites(self, group_id):
+        return sorted((v for v in self.invites.values() if v["group_id"] == group_id and v["expires_at"] > _now()),
+                      key=lambda v: v["created_at"])
 
     def pending_invite(self, phone_hmac):
         rows = [v for v in self.invites.values() if v["phone_hmac"] == phone_hmac and v["expires_at"] > _now()]
@@ -563,10 +569,17 @@ class SupabaseRepo:
         rows = self._get("users", {"id": f"eq.{user_id}", "select": "phone_enc"})
         return rows[0]["phone_enc"] if rows else None
 
-    def create_invite(self, group_id, phone_hmac, invited_by):
-        self._post("group_invites", {"group_id": group_id, "phone_hmac": phone_hmac, "invited_by": invited_by,
-                                     "expires_at": (_now() + timedelta(days=7)).isoformat()},
-                   prefer="return=minimal,resolution=merge-duplicates", params={"on_conflict": "group_id,phone_hmac"})
+    def create_invite(self, group_id, phone_hmac, invited_by, phone_enc=None):
+        row = {"group_id": group_id, "phone_hmac": phone_hmac, "invited_by": invited_by,
+               "created_at": _now().isoformat(), "expires_at": (_now() + timedelta(days=7)).isoformat()}
+        if phone_enc:
+            row["phone_enc"] = phone_enc
+        self._post("group_invites", row, prefer="return=minimal,resolution=merge-duplicates",
+                   params={"on_conflict": "group_id,phone_hmac"})
+
+    def list_invites(self, group_id):
+        return self._get("group_invites", {"group_id": f"eq.{group_id}", "expires_at": f"gt.{_now().isoformat()}",
+                                           "order": "created_at.asc"})
 
     def pending_invite(self, phone_hmac):
         try:

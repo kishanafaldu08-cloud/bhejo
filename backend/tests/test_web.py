@@ -164,3 +164,65 @@ def test_selftest_hidden_on_public_address(env, monkeypatch):
     monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "bhejo-backend.vercel.app")
     c = TestClient(main.app, base_url="https://bhejo-backend.vercel.app")
     assert c.get("/internal/selftest").status_code == 404
+
+
+# ---------------------------------------------------------------- family page
+def _post(client, path, **data):
+    return client.post(path, data=data, headers={"Origin": ORIGIN}, follow_redirects=True)
+
+
+def test_family_portal_flow(env):
+    deps, m, client = env
+    login(deps, client)                                   # owner: ...0001
+    page = client.get("/app/family")
+    assert page.status_code == 200 and "Create group" in page.text
+
+    r = _post(client, "/app/family/create", name="Sharma <b>Ghar</b>")
+    assert "Created" in r.text and "Sharma" in r.text and "<b>Ghar</b>" not in r.text
+    assert "Add a family member" in r.text
+
+    say(deps, "919900000002", "hi"); say(deps, "919900000002", "yes")
+    r = _post(client, "/app/family/invite", phone="99000 00002")
+    assert "Invite sent" in r.text
+    assert "+91 99000 00002" in r.text and "Waiting for" in r.text     # owner sees the invited number
+    assert any("join" in body for to, body in m.sent if to == "919900000002")
+
+    bad = _post(client, "/app/family/invite", phone="12")
+    assert "full number" in bad.text
+
+    inv = deps.repo.list_invites(deps.repo.active_group(next(iter(deps.repo.users)))["id"])[0]
+    r = _post(client, "/app/family/cancel-invite", invite=inv["id"])
+    assert "Invite cancelled" in r.text and "Waiting for" not in r.text
+    _post(client, "/app/family/invite", phone="9900000002")
+
+    # The invited person joins from their own dashboard.
+    c2 = TestClient(main.app, base_url=ORIGIN)
+    login(deps, c2, phone="919900000002")
+    p2 = c2.get("/app/family")
+    assert "You've been invited" in p2.text
+    r = _post(c2, "/app/family/join")
+    assert "You joined" in r.text and "Only the group owner can add numbers" in r.text
+    assert "Remove from group" not in r.text
+
+    # Owner sees both members; auto-share toggles; owner removes the member.
+    r = client.get("/app/family")
+    assert "+91 99000 00001" in r.text and "+91 99000 00002" in r.text and "Owner" in r.text
+    r = _post(client, "/app/family/auto-on")
+    assert "Auto-share is <b>on</b>" in r.text and 'aria-checked="true"' in r.text
+    member_id = next(u for u, row in deps.repo.users.items() if u != deps.repo.active_group(u)["created_by"])
+    # A member can't remove anyone.
+    assert "Only the person who created" in _post(c2, "/app/family/remove", member=member_id).text
+    r = _post(client, "/app/family/remove", member=member_id)
+    assert "Removed from the group" in r.text and "+91 99000 00002" not in r.text
+    assert deps.repo.active_group(member_id) is None
+
+    r = _post(client, "/app/family/leave")
+    assert "Create group" in r.text
+
+
+def test_family_actions_need_same_origin(env):
+    deps, m, client = env
+    login(deps, client)
+    r = client.post("/app/family/create", data={"name": "X"}, headers={"Origin": "https://evil.example"})
+    assert r.status_code == 403
+    assert deps.repo.active_group(next(iter(deps.repo.users))) is None

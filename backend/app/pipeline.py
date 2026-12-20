@@ -545,7 +545,8 @@ def _family(low: str, user: dict, phone: str, deps: Deps) -> str:
         if number == normalize_phone(phone):
             return "That's your own number."
         invitee_hash = crypto.keyed_hash(deps.hmac_key, "phone", number)
-        repo.create_invite(g["id"], invitee_hash, uid)
+        repo.create_invite(g["id"], invitee_hash, uid,
+                           crypto.encrypt_field(dek_for(deps, uid), number, "group_invites.phone"))
         repo.audit(uid, "group_invite")
         sent = False
         if repo.get_user_by_phone_hmac(invitee_hash):  # they've talked to Bhejo, so a message can reach them

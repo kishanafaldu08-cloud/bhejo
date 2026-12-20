@@ -136,6 +136,12 @@ def run(real: Deps) -> dict:
         text(b, "yes")
         users.append(_get_or_create_user(deps, b)[0])
         expect("Invite" in text(a, f"family invite +{b}"), "invite")
+        ua = _get_or_create_user(deps, a)[0]
+        g = deps.repo.active_group(ua["id"])
+        invs = deps.repo.list_invites(g["id"])
+        expect(len(invs) == 1 and invs[0].get("phone_enc"), "invite listed with encrypted number")
+        from .web import _render_family
+        expect(b[-5:] in _render_family(deps, deps.repo.get_user(ua["id"]), a, ""), "family page shows invite")
         expect(text(b, "join").startswith("You joined *Test Ghar*"), "join")
         text(b, "250 sabzi")
         expect(text(b, "ghar").startswith("Shared ₹250"), "share")
