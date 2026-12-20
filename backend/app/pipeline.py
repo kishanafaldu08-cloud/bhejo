@@ -292,7 +292,7 @@ def record_entries(text: str, msg: dict, user: dict, deps: Deps, source: str = "
     uid = user["id"]
     repo = deps.repo
     now = deps.now()
-    parsed = parse_text(text)
+    parsed = parse_text(text, spoken=(source == "voice"))
     if not parsed.entries and deps.extractor is not None and looks_like_amount(text):
         ai = deps.extractor.extract_entries(mask_sensitive(text))
         if ai:

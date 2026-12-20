@@ -300,3 +300,30 @@ def test_dashboard_command_gives_single_use_link(env):
     assert len(repo.links) == 1
     token_hash = next(iter(repo.links))
     assert token_hash not in r  # only the hash is stored, never the token
+
+
+# --- spoken amounts (Whisper writes 'seven twenty-four' as '7.24') ---------------------
+import pytest as _pytest
+
+from app.entries import parse_text as _pt
+
+
+@_pytest.mark.parametrize("text,amount,label", [
+    ("It's 7.24 for pizza.", 724, "Pizza"),
+    ("7:24 pizza", 724, "Pizza"),
+    ("It's 724 for pizza.", 724, "Pizza"),
+    ("seven hundred twenty four pizza", 724, "Pizza"),
+    ("seven twenty-four pizza", 724, "Pizza"),
+    ("nine fifty movie", 950, "Movie"),
+    ("one thousand two hundred fifty groceries", 1250, "Groceries"),
+    ("I spent 300 on petrol", 300, "Petrol"),
+    ("at 7:24 paid 300 for petrol", 300, "Petrol"),
+])
+def test_spoken_amounts(text, amount, label):
+    r = _pt(text, spoken=True)
+    assert [(e.amount_paise, e.label) for e in r.entries] == [(amount * 100, label)]
+
+
+def test_typed_decimals_stay_decimals():
+    assert _pt("7.50 parking").entries[0].amount_paise == 750
+    assert _pt("12.50 paise candy", spoken=True).entries[0].amount_paise == 1250

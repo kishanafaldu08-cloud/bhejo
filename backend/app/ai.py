@@ -122,7 +122,8 @@ class GroqTranscriber:
                 "https://api.groq.com/openai/v1/audio/transcriptions",
                 headers={"Authorization": f"Bearer {self.api_key}"},
                 data={"model": "whisper-large-v3-turbo", "response_format": "json", "temperature": "0",
-                      "prompt": "Hinglish expense note, e.g. 50 ki chai, 300 ka petrol, kal 200 doodh."},
+                      "prompt": ("Hinglish expense note in rupees. Write amounts as whole numbers: "
+                                 "724 pizza, 50 ki chai, 300 ka petrol, 1250 groceries, kal 200 doodh.")},
                 files={"file": (f"voice.{ext}", audio, content_type)},
             )
         except httpx.HTTPError as exc:

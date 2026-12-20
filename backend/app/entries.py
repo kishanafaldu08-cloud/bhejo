@@ -23,7 +23,13 @@ _FILLER = {
     "spent", "spend", "liya", "liye", "lia", "the", "tha", "thi", "a", "an", "of", "wala", "wali", "cash",
     "upi", "online", "se", "aaj", "today", "kal", "yesterday", "parso", "hua", "hue", "gaya", "gaye",
     "ye", "yeh", "woh", "wo", "is", "was", "bhi", "only", "sirf", "total", "hai", "hain",
+    # spoken English fillers that Whisper writes out ("It's 724 for pizza", "I spent 300 on petrol")
+    "it", "its", "s", "i", "i've", "ive", "my", "we", "just", "that", "this", "um", "uh", "so",
+    "rupees.", "bucks", "paise", "paisa", "spent.", "got", "bought", "had", "and", "at", "to", "in", "from", "ok", "okay",
 }
+_TENS = {"twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"}
+_TEENS = {"eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+          "seventeen": 17, "eighteen": 18, "nineteen": 19}
 
 
 @dataclass
@@ -60,9 +66,43 @@ def _day_offset(text: str) -> int:
     return _day_word(text) or 0
 
 
-def _amount(segment: str) -> tuple[int | None, str]:
-    """Find one amount in a segment; return (paise, segment with the amount removed)."""
-    s = segment.lower()
+def _spoken_pair(words: list[str], i: int) -> tuple[int, int] | None:
+    """'seven twenty four' / 'seven twenty-four' / 'nine fifty' -> (724, next index): how
+    people say three-digit prices. Returns None when the words aren't that pattern."""
+    def two_digit(j):
+        if j >= len(words):
+            return None
+        w = words[j]
+        if w in _TEENS:
+            return _TEENS[w], j + 1
+        if w in _TENS:
+            n = _NUM_WORDS[w]
+            if j + 1 < len(words) and words[j + 1] in _NUM_WORDS and _NUM_WORDS[words[j + 1]] < 10:
+                return n + _NUM_WORDS[words[j + 1]], j + 2
+            return n, j + 1
+        if w == "ten":
+            return 10, j + 1
+        return None
+    first = words[i]
+    if first in _NUM_WORDS and _NUM_WORDS[first] < 10:
+        nxt = two_digit(i + 1)
+        if nxt:
+            return _NUM_WORDS[first] * 100 + nxt[0], nxt[1]
+    return None
+
+
+def _amount(segment: str, spoken: bool = False) -> tuple[int | None, str]:
+    """Find one amount in a segment; return (paise, segment with the amount removed).
+    spoken=True for voice transcripts: Whisper writes a spoken 'seven twenty-four' as
+    '7.24' or '7:24' (like a time), which means ₹724, not ₹7.24."""
+    s = segment.lower().replace("-", " ")
+    if spoken:
+        t = re.search(r"(?<![\d.:])([1-9])[.:](\d{2})(?![\d.:])", s)
+        others = re.sub(r"(?<![\d.:])[1-9][.:]\d{2}(?![\d.:])", " ", s) if t else s
+        if t and not re.search(r"\b(paise|paisa|point|cents?)\b", s) and not re.search(r"\d", others):
+            return (int(t.group(1)) * 100 + int(t.group(2))) * 100, s[:t.start()] + " " + s[t.end():]
+        if t and ":" in t.group(0):
+            s = others  # a clock time next to the real amount ('at 7:24 paid 300')
     m = re.search(r"(?:₹|rs\.?\s*|inr\s*)?(\d{1,3}(?:,\d{2,3})+|\d+)(?:\.(\d{1,2}))?\s*(k|hazaar|hazar|thousand)?\b", s)
     if m:
         rupees = int(m.group(1).replace(",", ""))
@@ -76,8 +116,17 @@ def _amount(segment: str) -> tuple[int | None, str]:
     for i, w in enumerate(words):
         if w in _FRACTION_HUNDREDS and i + 1 < len(words) and words[i + 1] == "sau" and _FRACTION_HUNDREDS[w]:
             return _FRACTION_HUNDREDS[w] * 100, " ".join(words[:i] + words[i + 2:])
+        pair = _spoken_pair(words, i)
+        if pair and not (pair[1] < len(words) and words[pair[1]] in ("hazaar", "hazar", "thousand", "sau", "hundred")):
+            return pair[0] * 100, " ".join(words[:i] + words[pair[1]:])
+        if w in _TEENS:
+            return _TEENS[w] * 100, " ".join(words[:i] + words[i + 1:])
         if w in _NUM_WORDS:
             n, j = _NUM_WORDS[w], i + 1
+            if w in _TENS and j < len(words) and words[j] in _NUM_WORDS and _NUM_WORDS[words[j]] < 10 \
+                    and not (j + 1 < len(words) and words[j + 1] in ("sau", "hundred", "hazaar", "hazar", "thousand")):
+                n, j = n + _NUM_WORDS[words[j]], j + 1  # 'twenty four'
+                return n * 100, " ".join(words[:i] + words[j:])
             if j < len(words) and words[j] in ("hazaar", "hazar", "thousand"):
                 n, j = n * 1000, j + 1
                 if j + 1 < len(words) and words[j] in _NUM_WORDS and words[j + 1] in ("sau", "hundred"):
@@ -86,8 +135,17 @@ def _amount(segment: str) -> tuple[int | None, str]:
                 n, j = n * 100, j + 1
             elif n < 10:
                 continue  # 'ek', 'do' alone are too ambiguous ('do' is also a verb)
-            if n >= 100 and j < len(words) and words[j] in _NUM_WORDS:  # 'teen sau bees' = 320
+            if n >= 100 and j < len(words) and words[j] == "and":
+                j += 1
+            if n >= 100 and j < len(words) and words[j] in _TEENS:
+                n, j = n + _TEENS[words[j]], j + 1
+            elif n >= 100 and j < len(words) and words[j] in _NUM_WORDS:  # 'teen sau bees' = 320
                 n, j = n + _NUM_WORDS[words[j]], j + 1
+                if words[j - 1] in _TENS and j < len(words) and words[j] in _NUM_WORDS and _NUM_WORDS[words[j]] < 10:
+                    n, j = n + _NUM_WORDS[words[j]], j + 1  # 'seven hundred twenty four'
+            if n >= 1000 and j < len(words) and words[j] in _NUM_WORDS and _NUM_WORDS[words[j]] < 10 \
+                    and j + 1 < len(words) and words[j + 1] in ("sau", "hundred"):
+                n, j = n + _NUM_WORDS[words[j]] * 100, j + 2
             return n * 100, " ".join(words[:i] + words[j:])
         if w == "sau":
             return 10000, " ".join(words[:i] + words[i + 1:])
@@ -95,11 +153,12 @@ def _amount(segment: str) -> tuple[int | None, str]:
 
 
 def _label(rest: str) -> str:
-    words = [w for w in re.findall(r"[a-zA-Z\u0900-\u097F]+", rest) if w.lower() not in _FILLER]
+    words = [w for w in re.findall(r"[a-zA-Z\u0900-\u097F']+", rest)
+             if w.lower().strip("'") not in _FILLER and w.lower().replace("'", "") not in _FILLER]
     return " ".join(words[:4]).strip().title()
 
 
-def parse_text(text: str) -> ParsedText:
+def parse_text(text: str, spoken: bool = False) -> ParsedText:
     out = ParsedText(day_offset=_day_offset(text))
     notes = []
     current = 0  # a day word applies to its own item and the items after it
@@ -109,14 +168,14 @@ def parse_text(text: str) -> ParsedText:
         word = _day_word(seg)
         if word is not None:
             current = word
-        paise, rest = _amount(seg)
+        paise, rest = _amount(seg, spoken)
         label = _label(rest)
         if paise and paise > 0:
             out.entries.append(Entry(paise, label or "Cash", current))
         elif label:
             # Keep the user's own words for notes ("mummy ki dawai"), minus edge fillers.
             words = re.findall(r"[^\s,.!?]+", seg)
-            while words and words[0].lower() in ("ye", "yeh", "woh", "wo", "this", "that", "was", "it"):
+            while words and words[0].lower() in ("ye", "yeh", "woh", "wo", "this", "that", "was", "it", "it's", "its"):
                 words.pop(0)
             while words and words[-1].lower() in ("thi", "tha", "the", "hai", "hain", "was", "tho"):
                 words.pop()
