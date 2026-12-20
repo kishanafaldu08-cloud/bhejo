@@ -56,6 +56,18 @@ class KapsoClient:
             log.warning("send failed: HTTP %s code %s", r.status_code, code or "-")
         r.raise_for_status()
 
+    def send_buttons(self, to: str, body: str, buttons: list[tuple[str, str]]) -> None:
+        """WhatsApp reply buttons (at most 3; titles up to 20 characters)."""
+        url = f"{self.api_base}/{self.phone_number_id}/messages"
+        r = self.http.post(url, headers=self._auth(url), json={
+            "messaging_product": "whatsapp", "to": to, "type": "interactive",
+            "interactive": {"type": "button", "body": {"text": body[:1024]},
+                            "action": {"buttons": [{"type": "reply", "reply": {"id": i[:256], "title": t[:20]}}
+                                                   for i, t in buttons[:3]]}}})
+        if r.status_code >= 400:
+            log.warning("buttons send failed: HTTP %s", r.status_code)
+        r.raise_for_status()
+
     def download_media(self, message: dict, max_bytes: int) -> tuple[bytes, str]:
         """Return (bytes, content_type). Kapso includes a media URL in the webhook payload;
         if it isn't there, ask the API for one by media id."""

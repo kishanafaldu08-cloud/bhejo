@@ -94,7 +94,8 @@ def logged(amount: int, payee: str, category: str | None, at: datetime, shared: 
     return f"✅ Logged {inr(amount)} · {payee}\n{cat} · {when(at)}{extra}\nReply *undo* to remove"
 
 
-def logged_many(items: list[tuple[int, str, str | None]], at: datetime, note: str | None = None) -> str:
+def logged_many(items: list[tuple[int, str, str | None]], at: datetime, note: str | None = None,
+                shared: bool = False) -> str:
     when_txt = "today" if at.date() == datetime.now(at.tzinfo).date() else day(at)
     if len(items) == 1:
         a, label, cat = items[0]
@@ -104,6 +105,8 @@ def logged_many(items: list[tuple[int, str, str | None]], at: datetime, note: st
         head = f"✅ Logged {len(items)} entries · {when_txt}\n{rows}"
     if note:
         head += f"\n📝 Note: {note}"
+    if shared:
+        head += "\nShared with family"
     return head + "\nReply *undo* to remove the last one"
 
 
@@ -191,6 +194,25 @@ def family_invited(sent: bool, tried: bool = False) -> str:
                 "reply *join*.")
     return ("Invite saved. Ask them to message Bhejo; Bhejo will show them the invite and they reply *join*. "
             "Nothing is shared until they do.")
+
+
+def share_question(group: str, n: int) -> str:
+    what = "this" if n == 1 else f"these {n}"
+    return f"👪 Share {what} with *{group}*?"
+
+
+def share_fallback(group: str) -> str:
+    return f"👪 Reply *ghar* to share with *{group}*, or *family auto on* to share everything."
+
+
+def shared_now(n: int, group: str, always: bool = False) -> str:
+    what = "it" if n == 1 else f"all {n}"
+    tail = "\nFrom now on every new expense is shared automatically. Turn it off with *family auto off*." if always else ""
+    return f"👪 Shared {what} with *{group}*.{tail}"
+
+
+KEPT_PRIVATE = "🔒 Kept private. Only you can see it."
+SHARE_GONE = "That expense isn't there any more, so there's nothing to share."
 
 
 FAMILY_DECLINED = "Invite declined. Nobody was told; your expenses stay private."

@@ -8,6 +8,7 @@ import logging
 import re
 import secrets
 import uuid
+from contextvars import ContextVar
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -94,6 +95,70 @@ def _share_target(deps: Deps, user: dict) -> str | None:
     return gid if g and g["id"] == gid else None
 
 
+_NEW_EXPENSES: ContextVar[list | None] = ContextVar("bhejo_new_expenses", default=None)
+SHARE_PREFIX, ALWAYS_PREFIX, PRIVATE_ID = "fs:", "fa:", "fp"
+
+
+def _track(e: Expense) -> Expense:
+    """Remember expenses saved while handling this message, so we can offer to share them."""
+    lst = _NEW_EXPENSES.get()
+    if lst is not None:
+        lst.append(e)
+    return e
+
+
+def _share_offer(user: dict, deps: Deps) -> tuple[str, list[tuple[str, str]], str] | None:
+    """(question, buttons, fallback text) when the user is in a family group, auto-share is off,
+    and this message saved spending that isn't shared yet."""
+    new = [e for e in (_NEW_EXPENSES.get() or []) if e.direction == "debit" or e.is_refund]
+    new = [e for e in new if not e.group_id and e.status == "confirmed"]
+    if not new:
+        return None
+    g = deps.repo.active_group(user["id"])
+    if not g or user.get("auto_share_group_id") == g["id"]:
+        return None
+    name = group_name(deps, g)
+    ids = ",".join(e.id for e in new[:6])
+    return (replies.share_question(name, len(new[:6])),
+            [(SHARE_PREFIX + ids, "👪 Share"), (ALWAYS_PREFIX + ids, "Always share"), (PRIVATE_ID, "Keep private")],
+            replies.share_fallback(name))
+
+
+def _handle_button(button_id: str, user: dict, deps: Deps) -> str:
+    repo = deps.repo
+    uid = user["id"]
+    if button_id == PRIVATE_ID:
+        return replies.KEPT_PRIVATE
+    if not button_id.startswith((SHARE_PREFIX, ALWAYS_PREFIX)):
+        return replies.HELP
+    g = repo.active_group(uid)
+    if not g:
+        return replies.FAMILY_NONE
+    n = 0
+    for eid in button_id[3:].split(",")[:6]:
+        e = repo.get_expense(eid.strip())
+        if e and e.user_id == uid:   # only your own expenses, whatever the button says
+            repo.update_expense(e.id, group_id=g["id"])
+            n += 1
+    always = button_id.startswith(ALWAYS_PREFIX)
+    if always:
+        repo.update_user(uid, auto_share_group_id=g["id"])
+        repo.audit(uid, "auto_share_on")
+    if not n and not always:
+        return replies.SHARE_GONE
+    return replies.shared_now(max(n, 1), group_name(deps, g), always)
+
+
+def _button_id(msg: dict) -> str | None:
+    """Reply-button press: Meta sends type 'interactive' (button_reply) or, for template buttons, 'button'."""
+    if msg.get("type") == "interactive":
+        it = msg.get("interactive") or {}
+        return ((it.get("button_reply") or {}).get("id") or (it.get("list_reply") or {}).get("id"))
+    if msg.get("type") == "button":
+        return (msg.get("button") or {}).get("payload")
+    return None
+
+
 # ---------------- entry point ----------------
 
 def handle_message(msg: dict, deps: Deps) -> None:
@@ -101,8 +166,37 @@ def handle_message(msg: dict, deps: Deps) -> None:
     if not phone:
         log.warning("message without sender; skipped")
         return
-    send = lambda body: deps.messenger.send_text(phone, body)  # noqa: E731
+    outbox: list[str] = []
+    token = _NEW_EXPENSES.set([])
+    try:
+        user = _handle_message(msg, deps, phone, outbox.append)
+        offer = _share_offer(user, deps) if user else None
+    finally:
+        _NEW_EXPENSES.reset(token)
+    _flush(deps, phone, outbox, offer)
 
+
+def _flush(deps: Deps, phone: str, outbox: list[str], offer) -> None:
+    """Send the replies; when there's a share offer, attach buttons to the last reply."""
+    if not offer:
+        for body in outbox:
+            deps.messenger.send_text(phone, body)
+        return
+    question, buttons, fallback = offer
+    for body in outbox[:-1]:
+        deps.messenger.send_text(phone, body)
+    last = (outbox[-1] + "\n\n" if outbox else "") + question
+    send_buttons = getattr(deps.messenger, "send_buttons", None)
+    if send_buttons and len(last) <= 1024:
+        try:
+            send_buttons(phone, last, buttons)
+            return
+        except Exception as exc:  # noqa: BLE001  fall back to plain text
+            log.warning("buttons failed: %s", exc.__class__.__name__)
+    deps.messenger.send_text(phone, (outbox[-1] + "\n\n" if outbox else "") + fallback)
+
+
+def _handle_message(msg: dict, deps: Deps, phone: str, send) -> dict | None:
     user, is_new = _get_or_create_user(deps, phone)
     kind = msg.get("type")
     text = ((msg.get("text") or {}).get("body") or "").strip()
@@ -119,12 +213,16 @@ def handle_message(msg: dict, deps: Deps) -> None:
             send(replies.CONSENT_THANKS + extra)
         else:
             send(replies.WELCOME if is_new else replies.NEED_CONSENT)
-        return
+        return None
 
     if deps.repo.bump_usage(user["id"], deps.now().date()) > deps.max_inputs_per_day:
         send(replies.LIMIT)
-        return
+        return None
 
+    pressed = _button_id(msg)
+    if pressed:
+        send(_handle_button(pressed, user, deps))
+        return None
     mime = ((msg.get(kind) or {}).get("mime_type") or "").lower() if kind else ""
     if kind == "image" or (kind == "document" and mime.startswith("image/")):
         send(_handle_image(msg, user, deps))
@@ -135,10 +233,11 @@ def handle_message(msg: dict, deps: Deps) -> None:
     elif kind == "text":
         _handle_text(text, msg, user, phone, deps, send)
         if compact(text) in ("join", "familydecline", "decline") or text.lower().startswith("family"):
-            return
+            return user
     else:
         send(replies.UNSUPPORTED_FILE)
     _remind_invite(user, phone, deps, send)
+    return user
 
 
 INVITE_REMIND_EVERY = timedelta(hours=12)
@@ -285,12 +384,12 @@ def record_payment(p: ParsedPayment, user: dict, deps: Deps, source: str = "scre
 
     is_credit = p.direction == Direction.CREDIT
     group_id = _share_target(deps, user) if (not is_credit or p.is_refund) else None
-    expense = repo.insert_expense(Expense(
+    expense = _track(repo.insert_expense(Expense(
         id=str(uuid.uuid4()), user_id=uid, direction=p.direction.value, is_refund=p.is_refund,
         amount_paise=p.amount_paise, occurred_at=p.occurred_at, category=category, payee_id=payee.id,
         source=source, app=p.app.value if p.app != App.UNKNOWN else None, utr_hmac=utr_hmac,
         dedupe_hmac=dedupe_hmac, status="confirmed" if (category or is_credit) else "needs_review",
-        group_id=group_id))
+        group_id=group_id)))
 
     if is_credit:
         return replies.refund_noted(p.amount_paise, shown, category) if p.is_refund \
@@ -371,13 +470,13 @@ def record_entries(text: str, msg: dict, user: dict, deps: Deps, source: str = "
         if category is None and many:
             category = "Other"  # don't ask several questions at once
         note = parsed.note if (i == 0 and parsed.note) else None
-        exp = repo.insert_expense(Expense(
+        exp = _track(repo.insert_expense(Expense(
             id=str(uuid.uuid4()), user_id=uid, direction="debit", is_refund=False,
             amount_paise=entry.amount_paise, occurred_at=now + timedelta(days=entry.day_offset),
             category=category, payee_id=payee.id, source=source, app=None, utr_hmac=None,
             dedupe_hmac=crypto.keyed_hash(deps.hmac_key, "msg", f"{msg_id}:{i}"),
             note_enc=crypto.encrypt_field(dek, note, "expenses.note") if note else None,
-            status="confirmed" if category else "needs_review", group_id=group_id))
+            status="confirmed" if category else "needs_review", group_id=group_id)))
         if category is None:
             ask_for = exp
         saved.append((entry.amount_paise, label, category))
@@ -386,7 +485,8 @@ def record_entries(text: str, msg: dict, user: dict, deps: Deps, source: str = "
         repo.ask(uid, "new_payee", ask_for.id)
         body = replies.who_is(saved[0][1], saved[0][0])
     else:
-        body = replies.logged_many(saved, now + timedelta(days=parsed.entries[0].day_offset), parsed.note)
+        body = replies.logged_many(saved, now + timedelta(days=parsed.entries[0].day_offset), parsed.note,
+                                   shared=bool(group_id))
     return (note_reply + "\n\n" + body) if note_reply else body
 
 
@@ -458,6 +558,8 @@ def _answer_new_payee(text: str, q, uid: str, deps: Deps, send) -> None:
             payee.display_name_enc = crypto.encrypt_field(dek, label, "payees.display_name")
         repo.upsert_payee(payee)
     repo.update_expense(expense.id, category=category, status="confirmed")
+    expense.status, expense.category = "confirmed", category
+    _track(expense)
     repo.resolve(q.id)
     send(replies.payee_saved(raw, category, label))
 

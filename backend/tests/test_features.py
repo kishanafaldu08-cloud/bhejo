@@ -246,7 +246,7 @@ def test_family_end_to_end(env):
     say(deps, B, "250 sabzi")
     assert say(deps, B, "ghar").startswith("Shared ₹250 · Sabzi")
     say(deps, B, "family auto on")
-    assert "Shared with family" not in say(deps, B, "100 doodh")  # text reply format
+    assert "Shared with family" in say(deps, B, "100 doodh")  # auto-shared entries say so
     s = say(deps, A, "family summary")
     assert "₹350" in s and "You: ₹0" in s and "••0002: ₹350" in s
     # Private expense of A is not in the family view
@@ -399,3 +399,106 @@ def test_decline_removes_invite():
         handle_message({"from": p.ljust(12, "0"), "type": "text", "id": f"d{i}", "text": {"body": b}}, deps)
     assert deps.messenger.sent[-1][1].startswith("Invite declined")
     assert not deps.repo.invites
+
+
+# --- "Share with family?" buttons ------------------------------------------------------
+def _family_env():
+    import os
+    from datetime import datetime
+    from app.parsing.common import IST
+    from app.pipeline import Deps, handle_message
+    from app.repo import MemoryRepo
+
+    class M:
+        def __init__(self):
+            self.out = []
+
+        def send_text(self, to, body):
+            self.out.append((to, body, None))
+
+        def send_buttons(self, to, body, buttons):
+            self.out.append((to, body, buttons))
+
+    m = M()
+    deps = Deps(repo=MemoryRepo(), messenger=m, master_key=os.urandom(32), hmac_key=os.urandom(32),
+                ocr=lambda b: [], now=lambda: datetime(2026, 12, 20, 16, 0, tzinfo=IST))
+    n = [0]
+
+    def say(phone, body=None, button=None):
+        n[0] += 1
+        msg = {"from": phone, "id": f"b{n[0]}"}
+        if button:
+            msg.update(type="interactive", interactive={"type": "button_reply", "button_reply": {"id": button, "title": "x"}})
+        else:
+            msg.update(type="text", text={"body": body})
+        before = len(m.out)
+        handle_message(msg, deps)
+        return m.out[before:]
+
+    A, B = "919900000021", "919900000022"
+    for p in (A, B):
+        say(p, "hi"); say(p, "yes")
+    say(A, "family create Us"); say(A, f"family invite +{B}"); say(B, "join")
+    return deps, say, A, B
+
+
+def test_member_gets_share_buttons_and_share_works():
+    deps, say, A, B = _family_env()
+    out = say(B, "800 amazon")
+    body, buttons = out[-1][1], out[-1][2]
+    assert "₹800" in body and "Share this with *Us*?" in body
+    assert [t for _, t in buttons] == ["👪 Share", "Always share", "Keep private"]
+
+    done = say(B, button=buttons[0][0])
+    assert done[-1][1].startswith("👪 Shared it with *Us*")
+    g = deps.repo.active_group(next(u for u, r in deps.repo.users.items() if r.get("consent_at") and u))
+    shared = [e for e in deps.repo.expenses.values() if e.group_id]
+    assert len(shared) == 1 and shared[0].amount_paise == 80000
+
+    # Several items in one message: one question for all of them.
+    out = say(B, "50 chai, 300 petrol")
+    assert "these 2" in out[-1][1]
+    say(B, button=out[-1][2][1][0])          # Always share
+    assert len([e for e in deps.repo.expenses.values() if e.group_id]) == 3
+    out = say(B, "100 doodh")                # auto-share now on: no question, already shared
+    assert out[-1][2] is None and "Shared with family" in out[-1][1]
+
+
+def test_keep_private_and_no_buttons_outside_a_group():
+    deps, say, A, B = _family_env()
+    out = say(B, "120 auto")
+    assert say(B, button=out[-1][2][2][0])[-1][1].startswith("🔒 Kept private")
+    assert not any(e.group_id for e in deps.repo.expenses.values())
+    out = say("919900000099", "hi"); say("919900000099", "yes")
+    assert say("919900000099", "70 chai")[-1][2] is None       # not in a group: plain reply
+
+
+def test_button_cannot_share_someone_elses_expense():
+    deps, say, A, B = _family_env()
+    say(A, "family auto off")
+    out = say(A, "999 secret")
+    a_exp = next(e for e in deps.repo.expenses.values() if e.amount_paise == 99900)
+    say(B, button="fs:" + a_exp.id)          # B forges a button id with A's expense
+    assert deps.repo.get_expense(a_exp.id).group_id is None
+
+
+def test_buttons_fall_back_to_text_when_messenger_has_none():
+    import os
+    from datetime import datetime
+    from app.parsing.common import IST
+    from app.pipeline import Deps, handle_message
+    from app.repo import MemoryRepo
+
+    class T:
+        out = []
+
+        def send_text(self, to, body):
+            self.out.append(body)
+
+    deps = Deps(repo=MemoryRepo(), messenger=T(), master_key=os.urandom(32), hmac_key=os.urandom(32),
+                ocr=lambda b: [], now=lambda: datetime(2026, 12, 20, 16, 0, tzinfo=IST))
+    for i, (p, b) in enumerate([("919900000031", "hi"), ("919900000031", "yes"),
+                                ("919900000031", "family create Us"), ("919900000031", "family auto off"),
+                                ("919900000031", "40 chai")]):
+        handle_message({"from": p, "type": "text", "id": f"t{i}", "text": {"body": b}}, deps)
+    assert "Reply *ghar* to share with *Us*" in T.out[-1]
