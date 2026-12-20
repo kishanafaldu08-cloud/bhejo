@@ -5,6 +5,7 @@ protected /internal/selftest endpoint checks SupabaseRepo against the real datab
 
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -386,13 +387,28 @@ class SupabaseRepo:
         return len(r.json()) == 1
 
     _USER_COLS = "id,phone_hmac,consent_at,auto_share_group_id"
+    _USER_COLS_BASIC = "id,phone_hmac,consent_at"
+    _has_autoshare = True
+
+    def _users(self, params):
+        """Read users; keeps working if migration 0003 (auto_share_group_id) isn't applied yet."""
+        if self._has_autoshare:
+            try:
+                return self._get("users", {**params, "select": self._USER_COLS})
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 400 or "auto_share_group_id" not in exc.response.text:
+                    raise
+                SupabaseRepo._has_autoshare = False
+                logging.getLogger("bhejo").error("migration 0003 missing: users.auto_share_group_id")
+        rows = self._get("users", {**params, "select": self._USER_COLS_BASIC})
+        return [{**r, "auto_share_group_id": None} for r in rows]
 
     def get_user_by_phone_hmac(self, phone_hmac):
-        rows = self._get("users", {"phone_hmac": f"eq.{phone_hmac}", "select": self._USER_COLS})
+        rows = self._users({"phone_hmac": f"eq.{phone_hmac}"})
         return rows[0] if rows else None
 
     def get_user(self, user_id):
-        rows = self._get("users", {"id": f"eq.{user_id}", "select": self._USER_COLS})
+        rows = self._users({"id": f"eq.{user_id}"})
         return rows[0] if rows else None
 
     def create_user(self, phone_hmac, phone_enc_factory, wrapped_dek_factory):
@@ -400,7 +416,7 @@ class SupabaseRepo:
         row = self._post("users", {"id": uid, "phone_hmac": phone_hmac, "phone_enc": phone_enc_factory(uid)})[0]
         wrapped, version = wrapped_dek_factory(uid)
         self._post("user_keys", {"user_id": uid, "wrapped_dek": wrapped, "key_version": version})
-        return {k: row.get(k) for k in self._USER_COLS.split(",")}
+        return {k: row.get(k) for k in self._USER_COLS.split(",")}  # missing column -> None
 
     def update_user(self, user_id, **fields):
         self._patch("users", {"id": f"eq.{user_id}"}, fields)
