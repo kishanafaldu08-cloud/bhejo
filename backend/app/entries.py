@@ -175,7 +175,8 @@ def parse_text(text: str, spoken: bool = False) -> ParsedText:
         elif label:
             # Keep the user's own words for notes ("mummy ki dawai"), minus edge fillers.
             words = re.findall(r"[^\s,.!?]+", seg)
-            while words and words[0].lower() in ("ye", "yeh", "woh", "wo", "this", "that", "was", "it", "it's", "its"):
+            while words and words[0].lower() in ("ye", "yeh", "woh", "wo", "this", "that", "was", "it", "it's", "its",
+                                                 "uh", "um", "umm", "hmm", "so", "and", "for", "ok", "okay"):
                 words.pop(0)
             while words and words[-1].lower() in ("thi", "tha", "the", "hai", "hain", "was", "tho"):
                 words.pop()
