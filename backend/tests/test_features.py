@@ -1,0 +1,302 @@
+"""Text entries, voice notes, PDF bills, AI fallback, family groups."""
+
+import os
+from datetime import datetime, timedelta
+
+import pytest
+
+from app import replies
+from app.ai import mask_sensitive
+from app.bills import parse_bill, pdf_to_lines
+from app.entries import parse_text
+from app.parsing.common import IST
+from app.pdfgen import simple_pdf
+from app.pipeline import Deps, handle_message
+from app.repo import MemoryRepo
+
+NOW = datetime(2026, 12, 20, 14, 30, tzinfo=IST)
+A, B = "919900000001", "919900000002"
+
+
+class Msgr:
+    def __init__(self):
+        self.sent = []
+        self.media = {}
+
+    def send_text(self, to, body):
+        self.sent.append((to, body))
+
+    def download_media(self, message, max_bytes):
+        return self.media[message["id"]]
+
+    def last(self, to=None):
+        return next(b for t, b in reversed(self.sent) if to is None or t == to)
+
+
+class FakeExtractor:
+    def __init__(self, payment=None, entries=None):
+        self.payment, self.entries, self.calls = payment, entries, []
+
+    def extract_payment(self, text, kind):
+        self.calls.append(text)
+        return self.payment
+
+    def extract_entries(self, text):
+        self.calls.append(text)
+        return self.entries
+
+
+class FakeTranscriber:
+    def __init__(self, text):
+        self.text = text
+
+    def transcribe(self, audio, ctype):
+        return self.text
+
+
+@pytest.fixture
+def env():
+    repo, m = MemoryRepo(), Msgr()
+    deps = Deps(repo=repo, messenger=m, master_key=os.urandom(32), hmac_key=os.urandom(32),
+                ocr=lambda b: b.decode().split("|"), now=lambda: NOW, pdf_to_lines=pdf_to_lines,
+                dashboard_url="https://bhejo.example")
+    return deps, repo, m
+
+
+_n = 0
+
+
+def say(deps, phone, body):
+    global _n
+    _n += 1
+    handle_message({"from": phone, "type": "text", "id": f"m{_n}", "text": {"body": body}}, deps)
+    return deps.messenger.last(phone)
+
+
+def onboard(deps, phone=A):
+    say(deps, phone, "hi")
+    say(deps, phone, "yes")
+
+
+# ---------- text parser ----------
+
+@pytest.mark.parametrize("text,expected,offset", [
+    ("50 chai, 300 petrol", [(5000, "Chai"), (30000, "Petrol")], 0),
+    ("kal 200 ka doodh", [(20000, "Doodh")], -1),
+    ("do sau ka petrol", [(20000, "Petrol")], 0),
+    ("dedh sau sabzi", [(15000, "Sabzi")], 0),
+    ("₹1,250 rent", [(125000, "Rent")], 0),
+    ("2k kiraya", [(200000, "Kiraya")], 0),
+    ("Rs. 99.50 parking", [(9950, "Parking")], 0),
+    ("teen sau bees ka auto", [(32000, "Auto")], 0),
+    ("do hazaar paanch sau kiraya", [(250000, "Kiraya")], 0),
+    ("kal 50 chai, 300 petrol", [(5000, "Chai"), (30000, "Petrol")], -1),
+])
+def test_parse_text(text, expected, offset):
+    p = parse_text(text)
+    assert [(e.amount_paise, e.label) for e in p.entries] == expected
+    assert all(e.day_offset == offset for e in p.entries)
+
+
+def test_parse_text_note():
+    p = parse_text("ye mummy ki dawai thi aur 50 ki chai cash mein")
+    assert [(e.amount_paise, e.label) for e in p.entries] == [(5000, "Chai")]
+    assert p.note == "mummy ki dawai"
+
+
+# ---------- typed and voice entries ----------
+
+def test_typed_entries_logged_with_categories(env):
+    deps, repo, m = env
+    onboard(deps)
+    r = say(deps, A, "50 chai, kal 300 petrol")
+    assert "2 entries" in r and "Chai (Food)" in r and "Petrol (Transport)" in r
+    days = sorted(e.occurred_at.date() for e in repo.expenses.values())
+    assert days == [(NOW - timedelta(days=1)).date(), NOW.date()]
+    assert {e.source for e in repo.expenses.values()} == {"text"}
+
+
+def test_unknown_typed_payee_asks_once_then_remembers(env):
+    deps, repo, m = env
+    onboard(deps)
+    assert "New payee" in say(deps, A, "500 ramesh")
+    assert "Household" in say(deps, A, "dhobi")
+    assert "Dhobi (Household)" in say(deps, A, "300 ramesh")
+
+
+def test_voice_note_attaches_to_last_screenshot_and_adds_cash(env):
+    deps, repo, m = env
+    onboard(deps)
+    m.media["img1"] = ("To Sharma Medical|R450|Completed|20 Dec 2026, 2:20pm|Payment of R450 completed|"
+                       "Having issues?").encode(), "image/jpeg"
+    handle_message({"from": A, "type": "image", "id": "img1", "image": {"id": "x"}}, deps)
+    assert "Logged ₹450 · Sharma Medical" in m.last(A)
+    deps.transcriber = FakeTranscriber("ye mummy ki dawai thi aur 50 ki chai cash mein")
+    m.media["aud1"] = (b"OGG", "audio/ogg")
+    handle_message({"from": A, "type": "audio", "id": "aud1", "audio": {"id": "y", "mime_type": "audio/ogg"}}, deps)
+    r = m.last(A)
+    assert r.startswith("🎙️ Heard:") and "Note added to ₹450 · Sharma Medical: mummy ki dawai" in r
+    assert "₹50 · Chai (Food)" in r
+    medical = next(e for e in repo.expenses.values() if e.amount_paise == 45000)
+    assert medical.note_enc and "dawai" not in medical.note_enc  # stored encrypted
+
+
+def test_voice_uses_kapso_transcript_without_groq(env):
+    deps, repo, m = env
+    onboard(deps)
+    handle_message({"from": A, "type": "audio", "id": "a2", "audio": {"id": "y"},
+                    "kapso": {"transcript": {"text": "300 ka petrol"}}}, deps)
+    assert "₹300 · Petrol (Transport)" in m.last(A)
+
+
+def test_voice_without_transcriber(env):
+    deps, repo, m = env
+    onboard(deps)
+    m.media["a3"] = (b"OGG", "audio/ogg")
+    handle_message({"from": A, "type": "audio", "id": "a3", "audio": {"id": "y"}}, deps)
+    assert m.last(A) == replies.VOICE_UNAVAILABLE
+
+
+def test_ai_used_only_when_rules_find_nothing(env):
+    deps, repo, m = env
+    onboard(deps)
+    deps.extractor = FakeExtractor(entries={"entries": [{"amount": 220, "what": "auto", "day_offset": 0}]})
+    say(deps, A, "50 chai")
+    assert deps.extractor.calls == []  # rules handled it
+    say(deps, A, "kuch kharcha hua")  # no amount at all: AI not asked either
+    assert deps.extractor.calls == []
+    r = say(deps, A, "paanch")  # 'paanch' alone is ambiguous to the rules, so the AI is asked
+    assert deps.extractor.calls and "₹220 · Auto (Transport)" in r
+
+
+# ---------- screenshots: AI fallback ----------
+
+def test_unreadable_screenshot_uses_masked_ai_fallback(env):
+    deps, repo, m = env
+    onboard(deps)
+    deps.extractor = FakeExtractor(payment={
+        "is_payment": True, "direction": "paid", "status": "success", "amount": 780, "payee": "Dmart",
+        "date": "2026-12-19", "time": "18:05", "is_refund": False})
+    m.media["img2"] = ("Some new app|Paid to Dmart|Rs780|ref 123456789012|+91 98765 43210".encode(), "image/png")
+    handle_message({"from": A, "type": "image", "id": "img2", "image": {"id": "z"}}, deps)
+    assert "Logged ₹780 · Dmart" in m.last(A) and "Groceries" in m.last(A)
+    sent = deps.extractor.calls[0]
+    assert "123456789012" not in sent and "98765" not in sent  # masked before leaving the server
+
+
+def test_ai_answer_is_validated(env):
+    deps, repo, m = env
+    onboard(deps)
+    deps.extractor = FakeExtractor(payment={"is_payment": True, "amount": 500, "payee": "X",
+                                            "date": "2030-01-01", "status": "success", "direction": "paid"})
+    m.media["img3"] = (b"garbage", "image/png")
+    handle_message({"from": A, "type": "image", "id": "img3", "image": {"id": "z"}}, deps)
+    assert m.last(A) == replies.UNREADABLE  # future date rejected
+    assert not repo.expenses
+
+
+def test_mask_sensitive():
+    out = mask_sensitive("Paid ₹1,037 to amazon@apl UPI 600000000001 phone +91 98765 43210 A/c XXXXXX5951")
+    assert "₹1,037" in out and "amazon@apl" not in out and "600000000001" not in out
+    assert "98765" not in out and "5951" not in out
+
+
+# ---------- PDF bills ----------
+
+def test_pdf_bill_parsed_and_logged(env):
+    deps, repo, m = env
+    onboard(deps)
+    pdf = simple_pdf(["Torrent Power Ltd", "Electricity Bill", "Bill Date: 05/12/2026", "Units consumed 212",
+                      "Sub Total 1,980.00", "Amount Payable: Rs 2,310.00"])
+    m.media["doc1"] = (pdf, "application/pdf")
+    handle_message({"from": A, "type": "document", "id": "doc1",
+                    "document": {"id": "d", "mime_type": "application/pdf"}}, deps)
+    r = m.last(A)
+    assert "Logged ₹2,310 · Torrent Power" in r and "Bills" in r
+    (e,) = repo.expenses.values()
+    assert e.source == "pdf" and e.occurred_at.date().isoformat() == "2026-12-05"
+
+
+def test_bill_parser_prefers_grand_total():
+    p = parse_bill(["Swiggy", "Order date 18 Dec 2026", "Item total 410.00", "Taxes 20.50",
+                    "Grand Total ₹430.50"], now=NOW)
+    assert p.amount_paise == 43050 and p.payee_name == "Swiggy" and p.occurred_at.day == 18
+
+
+def test_not_a_bill(env):
+    deps, repo, m = env
+    onboard(deps)
+    m.media["doc2"] = (simple_pdf(["Hello", "This is a letter"]), "application/pdf")
+    handle_message({"from": A, "type": "document", "id": "doc2", "document": {"id": "d", "mime_type": "application/pdf"}}, deps)
+    assert m.last(A) == replies.UNREADABLE_PDF
+
+
+# ---------- family ----------
+
+def test_family_end_to_end(env):
+    deps, repo, m = env
+    onboard(deps, A)
+    assert say(deps, A, "family create sharma ghar").startswith("Created *Sharma Ghar*")
+    # B hasn't used Bhejo yet: invite is saved; B sees it after consent
+    assert "Ask them to message Bhejo" in say(deps, A, "family invite 9900000002")
+    assert say(deps, B, "hi") == replies.WELCOME
+    assert "family invite waiting" in say(deps, B, "haan")
+    assert say(deps, B, "join").startswith("You joined *Sharma Ghar*")
+    assert any(t == A and "joined" in b for t, b in m.sent)  # owner told
+    say(deps, B, "250 sabzi")
+    assert say(deps, B, "ghar").startswith("Shared ₹250 · Sabzi")
+    say(deps, B, "family auto on")
+    assert "Shared with family" not in say(deps, B, "100 doodh")  # text reply format
+    s = say(deps, A, "family summary")
+    assert "₹350" in s and "You: ₹0" in s and "••0002: ₹350" in s
+    # Private expense of A is not in the family view
+    say(deps, A, "999 gift")
+    assert "₹350" in say(deps, A, "family summary")
+
+
+def test_family_permissions(env):
+    deps, repo, m = env
+    onboard(deps, A)
+    onboard(deps, B)
+    assert say(deps, B, "ghar") == replies.FAMILY_NONE
+    assert say(deps, B, "join") == replies.FAMILY_NO_INVITE
+    say(deps, A, "family create x")
+    say(deps, A, "family invite +919900000002")
+    say(deps, B, "join")
+    assert say(deps, B, "family invite +919900000003") == replies.FAMILY_NOT_OWNER
+    assert say(deps, B, "family create other") == replies.FAMILY_ALREADY
+
+
+def test_owner_leaving_hands_group_over(env):
+    deps, repo, m = env
+    onboard(deps, A)
+    onboard(deps, B)
+    say(deps, A, "family create Ghar")
+    say(deps, A, "family invite +919900000002")
+    say(deps, B, "join")
+    say(deps, A, "family leave")
+    assert "You're in *Ghar* (1 member)" in say(deps, B, "family")
+
+
+def test_delete_my_data_keeps_family_for_others(env):
+    deps, repo, m = env
+    onboard(deps, A)
+    onboard(deps, B)
+    say(deps, A, "family create Ghar")
+    say(deps, A, "family invite +919900000002")
+    say(deps, B, "join")
+    say(deps, A, "delete my data")
+    assert say(deps, A, "confirm delete") == replies.DELETED
+    assert "You're in *Ghar*" in say(deps, B, "family")
+
+
+# ---------- dashboard link from WhatsApp ----------
+
+def test_dashboard_command_gives_single_use_link(env):
+    deps, repo, m = env
+    onboard(deps)
+    r = say(deps, A, "dashboard")
+    assert "https://bhejo.example/login?t=" in r
+    assert len(repo.links) == 1
+    token_hash = next(iter(repo.links))
+    assert token_hash not in r  # only the hash is stored, never the token

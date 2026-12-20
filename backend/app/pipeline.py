@@ -3,15 +3,21 @@ dropped; only the extracted fields are stored, encrypted with the user's key."""
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
+import secrets
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from . import crypto, replies
-from .categorize import categorize, category_from_reply
+from .ai import Extractor, Transcriber, mask_sensitive
+from .bills import parse_bill
+from .categorize import QUESTION_OPTIONS, categorize, category_from_reply
+from .entries import Entry, looks_like_amount, parse_text
 from .kapso import Messenger
 from .parsing import App, Direction, ParsedPayment, Status, parse_lines
 from .parsing.common import IST, compact, display_name
@@ -19,7 +25,10 @@ from .repo import Expense, Payee, Repo
 
 log = logging.getLogger("bhejo")
 
-CONSENT_WORDS = {"yes", "haan", "ha", "han", "ok", "okay", "agree", "y", "हाँ", "हां"}
+CONSENT_WORDS = {"yes", "haan", "ha", "han", "haa", "ok", "okay", "agree", "y", "हाँ", "हां"}
+NOTE_WINDOW = timedelta(minutes=10)
+LOGIN_TTL = timedelta(minutes=10)
+MAX_AMOUNT_PAISE = 1_00_00_000 * 100  # ₹1 crore
 
 
 @dataclass
@@ -32,15 +41,32 @@ class Deps:
     max_inputs_per_day: int = 60
     max_media_bytes: int = 5 * 1024 * 1024
     now: Callable[[], datetime] = lambda: datetime.now(IST)
+    extractor: Extractor | None = None
+    transcriber: Transcriber | None = None
+    pdf_to_lines: Callable | None = None
+    dashboard_url: str = ""
 
 
-def _dek(deps: Deps, user_id: str) -> bytes:
+# ---------------- helpers ----------------
+
+def normalize_phone(raw: str) -> str:
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) == 10:  # bare Indian mobile number
+        digits = "91" + digits
+    return digits
+
+
+def dek_for(deps: Deps, user_id: str) -> bytes:
     return crypto.unwrap_key(deps.master_key, deps.repo.get_wrapped_dek(user_id), user_id)
 
 
+def phone_hash(deps: Deps, phone: str) -> str:
+    return crypto.keyed_hash(deps.hmac_key, "phone", normalize_phone(phone))
+
+
 def _get_or_create_user(deps: Deps, phone: str) -> tuple[dict, bool]:
-    phone_hmac = crypto.keyed_hash(deps.hmac_key, "phone", phone)
-    user = deps.repo.get_user_by_phone_hmac(phone_hmac)
+    phone = normalize_phone(phone)
+    user = deps.repo.get_user_by_phone_hmac(phone_hash(deps, phone))
     if user:
         return user, False
     dek = crypto.new_data_key()
@@ -51,8 +77,24 @@ def _get_or_create_user(deps: Deps, phone: str) -> tuple[dict, bool]:
     def phone_enc(uid):
         return crypto.encrypt_field(dek, phone, "users.phone")
 
-    return deps.repo.create_user(phone_hmac, phone_enc, wrapped), True
+    return deps.repo.create_user(phone_hash(deps, phone), phone_enc, wrapped), True
 
+
+def payee_label(deps: Deps, payee: Payee | None, dek: bytes | None = None) -> str:
+    if not payee:
+        return "payee"
+    dek = dek or dek_for(deps, payee.user_id)
+    return crypto.decrypt_field(dek, payee.display_name_enc, "payees.display_name") or \
+        crypto.decrypt_field(dek, payee.raw_name_enc, "payees.raw_name") or "payee"
+
+
+def _share_target(deps: Deps, user: dict) -> str | None:
+    gid = user.get("auto_share_group_id")
+    g = deps.repo.active_group(user["id"]) if gid else None
+    return gid if g and g["id"] == gid else None
+
+
+# ---------------- entry point ----------------
 
 def handle_message(msg: dict, deps: Deps) -> None:
     phone = msg.get("from") or (msg.get("_conversation") or {}).get("phone_number")
@@ -69,7 +111,10 @@ def handle_message(msg: dict, deps: Deps) -> None:
         if not is_new and compact(text) in CONSENT_WORDS:
             deps.repo.set_consent(user["id"])
             deps.repo.audit(user["id"], "consent")
-            send(replies.CONSENT_THANKS)
+            extra = ""
+            if deps.repo.pending_invite(phone_hash(deps, phone)):
+                extra = "\n\nYou also have a family invite waiting: reply *join* to accept."
+            send(replies.CONSENT_THANKS + extra)
         else:
             send(replies.WELCOME if is_new else replies.NEED_CONSENT)
         return
@@ -78,31 +123,92 @@ def handle_message(msg: dict, deps: Deps) -> None:
         send(replies.LIMIT)
         return
 
-    if kind == "image":
-        _handle_image(msg, user, deps, send)
+    mime = ((msg.get(kind) or {}).get("mime_type") or "").lower() if kind else ""
+    if kind == "image" or (kind == "document" and mime.startswith("image/")):
+        send(_handle_image(msg, user, deps))
+    elif kind == "document" and (mime == "application/pdf" or not mime):
+        send(_handle_pdf(msg, user, deps))
+    elif kind in ("audio", "voice"):
+        send(_handle_audio(msg, user, deps))
     elif kind == "text":
-        _handle_text(text, user, deps, send)
-    elif kind in ("audio", "document"):
-        send(replies.NOT_YET)
+        _handle_text(text, msg, user, phone, deps, send)
     else:
-        send(replies.HELP)
+        send(replies.UNSUPPORTED_FILE)
 
 
-# ---------------- screenshots ----------------
+# ---------------- screenshots and bills ----------------
 
-def _handle_image(msg: dict, user: dict, deps: Deps, send) -> None:
+def _download(msg: dict, deps: Deps) -> tuple[bytes, str]:
+    return deps.messenger.download_media(msg, deps.max_media_bytes)
+
+
+def _log_media_error(exc: Exception, what: str) -> None:
+    # Log only the error type and our own safe messages: httpx errors include signed media URLs.
+    safe = exc.__class__.__name__ in ("MediaError", "ImportError", "ModuleNotFoundError", "ValueError")
+    log.error("%s failed: %s %s", what, exc.__class__.__name__, str(exc)[:120] if safe else "")
+
+
+def _handle_image(msg: dict, user: dict, deps: Deps) -> str:
     try:
-        data, _ctype = deps.messenger.download_media(msg, deps.max_media_bytes)
+        data, _ = _download(msg, deps)
         lines = deps.ocr(data)
         del data  # the image is never kept
     except Exception as exc:  # noqa: BLE001
-        # Log the error type and our own safe message only: httpx errors include signed media URLs.
-        detail = str(exc) if exc.__class__.__name__ in ("MediaError", "ImportError", "ModuleNotFoundError") else ""
-        log.error("media/ocr failed: %s %s", exc.__class__.__name__, detail)
-        send(replies.UNREADABLE)
-        return
-    parsed = parse_lines(lines, now=deps.now())
-    send(record_payment(parsed, user, deps))
+        _log_media_error(exc, "image")
+        return replies.UNREADABLE
+    p = parse_lines(lines, now=deps.now())
+    if p.status in (Status.FAILED, Status.PENDING):
+        return replies.status_not_logged(p.status.value, p.amount_paise)
+    if not p.is_complete:
+        p = _ai_payment(lines, "payment screenshot", deps) or p
+    if not p.is_complete:
+        return replies.UNREADABLE
+    return record_payment(p, user, deps, source="screenshot")
+
+
+def _handle_pdf(msg: dict, user: dict, deps: Deps) -> str:
+    if deps.pdf_to_lines is None:
+        return replies.UNSUPPORTED_FILE
+    try:
+        data, _ = _download(msg, deps)
+        lines = deps.pdf_to_lines(data, deps.ocr)
+        del data
+    except Exception as exc:  # noqa: BLE001
+        _log_media_error(exc, "pdf")
+        return replies.UNREADABLE_PDF
+    p = parse_bill(lines, now=deps.now())
+    if not p.is_complete:
+        p = _ai_payment(lines, "bill or invoice PDF", deps) or p
+    if not p.is_complete:
+        return replies.UNREADABLE_PDF
+    return record_payment(p, user, deps, source="pdf")
+
+
+def _ai_payment(lines: list[str], kind: str, deps: Deps) -> ParsedPayment | None:
+    if deps.extractor is None or not lines:
+        return None
+    r = deps.extractor.extract_payment(mask_sensitive("\n".join(lines)), kind)
+    if not r or not r.get("is_payment"):
+        return None
+    try:
+        amount = round(float(r.get("amount") or 0) * 100)
+        payee = (r.get("payee") or "").strip()[:80]
+        day = datetime.strptime((r.get("date") or "").strip(), "%Y-%m-%d")
+        hh, mm = 12, 0
+        if re.fullmatch(r"\d{1,2}:\d{2}", (r.get("time") or "").strip()):
+            hh, mm = map(int, r["time"].strip().split(":"))
+        at = day.replace(hour=hh, minute=mm, tzinfo=IST)
+    except (ValueError, TypeError):
+        return None
+    now = deps.now()
+    if not (0 < amount < MAX_AMOUNT_PAISE) or not payee or at > now + timedelta(days=1) or at.year < now.year - 2:
+        return None
+    status = {"success": Status.SUCCESS, "failed": Status.FAILED, "pending": Status.PENDING}.get(
+        r.get("status"), Status.SUCCESS)
+    return ParsedPayment(
+        app=App.UNKNOWN, status=status, amount_paise=amount, payee_name=payee, occurred_at=at,
+        direction=Direction.CREDIT if r.get("direction") == "received" else Direction.DEBIT,
+        is_refund=bool(r.get("is_refund")), warnings=["ai_extracted"])
 
 
 def _dedupe_key(p: ParsedPayment) -> tuple[str, str]:
@@ -112,14 +218,12 @@ def _dedupe_key(p: ParsedPayment) -> tuple[str, str]:
     return "fp", f"{p.direction.value}|{p.amount_paise}|{compact(p.payee_name or '')}|{minute}"
 
 
-def record_payment(p: ParsedPayment, user: dict, deps: Deps) -> str:
+def record_payment(p: ParsedPayment, user: dict, deps: Deps, source: str = "screenshot") -> str:
     """Save one parsed payment and return the reply text."""
-    if p.app == App.UNKNOWN or "unsupported_app" in p.warnings:
-        return replies.UNREADABLE if p.app == App.UNKNOWN else replies.UNSUPPORTED_APP
     if p.status in (Status.FAILED, Status.PENDING):
         return replies.status_not_logged(p.status.value, p.amount_paise)
     if not p.is_complete:
-        return replies.UNREADABLE  # week 1: the Gemini fallback plugs in here
+        return replies.UNREADABLE
 
     uid = user["id"]
     repo = deps.repo
@@ -134,79 +238,175 @@ def record_payment(p: ParsedPayment, user: dict, deps: Deps) -> str:
     if existing:
         return replies.already_logged(existing.amount_paise, shown, existing.occurred_at)
 
-    dek = _dek(deps, uid)
+    dek = dek_for(deps, uid)
     match_src = p.payee_vpa if p.payee_vpa and "@" in p.payee_vpa else p.payee_name
     payee_hmac = crypto.keyed_hash(hk, "payee", compact(match_src))
     payee = repo.find_payee(uid, payee_hmac)
     if payee:
         category = payee.default_category
-        label = crypto.decrypt_field(dek, payee.display_name_enc, "payees.display_name")
-        shown = label or shown
+        shown = crypto.decrypt_field(dek, payee.display_name_enc, "payees.display_name") or shown
     else:
         category = categorize(p.payee_name, p.payee_vpa, p.category_hint)
         payee = repo.upsert_payee(Payee(
             id=str(uuid.uuid4()), user_id=uid, match_hmac=payee_hmac, display_name_enc=None,
             raw_name_enc=crypto.encrypt_field(dek, shown, "payees.raw_name"), default_category=category))
 
+    is_credit = p.direction == Direction.CREDIT
+    group_id = _share_target(deps, user) if (not is_credit or p.is_refund) else None
     expense = repo.insert_expense(Expense(
         id=str(uuid.uuid4()), user_id=uid, direction=p.direction.value, is_refund=p.is_refund,
         amount_paise=p.amount_paise, occurred_at=p.occurred_at, category=category, payee_id=payee.id,
-        source="screenshot", app=p.app.value, utr_hmac=utr_hmac, dedupe_hmac=dedupe_hmac,
-        status="confirmed" if category else "needs_review"))
+        source=source, app=p.app.value if p.app != App.UNKNOWN else None, utr_hmac=utr_hmac,
+        dedupe_hmac=dedupe_hmac, status="confirmed" if (category or is_credit) else "needs_review",
+        group_id=group_id))
 
-    if p.direction == Direction.CREDIT:
+    if is_credit:
         return replies.refund_noted(p.amount_paise, shown, category) if p.is_refund \
             else replies.money_received(p.amount_paise, shown)
     if category is None:
         repo.ask(uid, "new_payee", expense.id)
         return replies.who_is(shown, p.amount_paise)
-    return replies.logged(p.amount_paise, shown, category, p.occurred_at)
+    return replies.logged(p.amount_paise, shown, category, p.occurred_at, shared=bool(group_id))
 
 
-# ---------------- text ----------------
+# ---------------- voice and typed entries ----------------
 
-def _handle_text(text: str, user: dict, deps: Deps, send) -> None:
+def _handle_audio(msg: dict, user: dict, deps: Deps) -> str:
+    kind = msg.get("type")
+    transcript = (((msg.get("kapso") or {}).get("transcript") or {}).get("text") or "").strip()
+    if not transcript and deps.transcriber is not None:
+        try:
+            data, ctype = _download(msg, deps)
+            mime = ctype or (msg.get(kind) or {}).get("mime_type", "audio/ogg")
+            transcript = deps.transcriber.transcribe(data, mime.split(";")[0]) or ""
+            del data  # the audio is never kept
+        except Exception as exc:  # noqa: BLE001
+            _log_media_error(exc, "audio")
+            transcript = ""
+    if not transcript:
+        return replies.VOICE_UNAVAILABLE
+    return replies.heard(transcript) + record_entries(transcript, msg, user, deps, source="voice")
+
+
+def record_entries(text: str, msg: dict, user: dict, deps: Deps, source: str = "text") -> str:
+    uid = user["id"]
+    repo = deps.repo
+    now = deps.now()
+    parsed = parse_text(text)
+    if not parsed.entries and deps.extractor is not None and looks_like_amount(text):
+        ai = deps.extractor.extract_entries(mask_sensitive(text))
+        if ai:
+            for e in ai.get("entries") or []:
+                try:
+                    amt = round(float(e.get("amount") or 0) * 100)
+                    off = max(-7, min(0, int(e.get("day_offset") or 0)))
+                except (TypeError, ValueError):
+                    continue
+                if 0 < amt < MAX_AMOUNT_PAISE:
+                    parsed.entries.append(Entry(amt, (e.get("what") or "Cash").strip().title()[:40], off))
+            parsed.note = (ai.get("note") or "").strip()[:120] or parsed.note
+
+    dek = dek_for(deps, uid)
+    previous = repo.last_expense(uid)
+    note_reply = ""
+    if parsed.note and source == "voice" and previous and \
+            now - previous.created_at.astimezone(IST) <= NOTE_WINDOW:
+        repo.update_expense(previous.id, note_enc=crypto.encrypt_field(dek, parsed.note, "expenses.note"))
+        name = payee_label(deps, repo.get_payee(previous.payee_id), dek) if previous.payee_id else "payee"
+        note_reply = replies.note_added(parsed.note, previous.amount_paise, name)
+        parsed.note = None
+
+    if not parsed.entries:
+        return note_reply or replies.NO_AMOUNT
+
+    msg_id = msg.get("id") or str(uuid.uuid4())
+    group_id = _share_target(deps, user)
+    many = len(parsed.entries) > 1
+    saved: list[tuple[int, str, str | None]] = []
+    ask_for: Expense | None = None
+    for i, entry in enumerate(parsed.entries[:10]):
+        label = entry.label or "Cash"
+        payee_hmac = crypto.keyed_hash(deps.hmac_key, "payee", compact(label))
+        payee = repo.find_payee(uid, payee_hmac)
+        if payee:
+            category = payee.default_category
+            label = crypto.decrypt_field(dek, payee.display_name_enc, "payees.display_name") or label
+        else:
+            category = categorize(label)
+            payee = repo.upsert_payee(Payee(
+                id=str(uuid.uuid4()), user_id=uid, match_hmac=payee_hmac, display_name_enc=None,
+                raw_name_enc=crypto.encrypt_field(dek, label, "payees.raw_name"), default_category=category))
+        if category is None and many:
+            category = "Other"  # don't ask several questions at once
+        note = parsed.note if (i == 0 and parsed.note) else None
+        exp = repo.insert_expense(Expense(
+            id=str(uuid.uuid4()), user_id=uid, direction="debit", is_refund=False,
+            amount_paise=entry.amount_paise, occurred_at=now + timedelta(days=entry.day_offset),
+            category=category, payee_id=payee.id, source=source, app=None, utr_hmac=None,
+            dedupe_hmac=crypto.keyed_hash(deps.hmac_key, "msg", f"{msg_id}:{i}"),
+            note_enc=crypto.encrypt_field(dek, note, "expenses.note") if note else None,
+            status="confirmed" if category else "needs_review", group_id=group_id))
+        if category is None:
+            ask_for = exp
+        saved.append((entry.amount_paise, label, category))
+
+    if ask_for is not None:
+        repo.ask(uid, "new_payee", ask_for.id)
+        body = replies.who_is(saved[0][1], saved[0][0])
+    else:
+        body = replies.logged_many(saved, now + timedelta(days=parsed.entries[0].day_offset), parsed.note)
+    return (note_reply + "\n\n" + body) if note_reply else body
+
+
+# ---------------- text commands ----------------
+
+def _handle_text(text: str, msg: dict, user: dict, phone: str, deps: Deps, send) -> None:
     uid = user["id"]
     repo = deps.repo
     c = compact(text)
+    low = " ".join(text.lower().split())
     q = repo.open_question(uid)
 
     if c in ("confirmdelete", "deleteconfirm") and q and q.kind == "confirm_delete":
-        repo.audit(uid, "delete_all")
-        repo.delete_user(uid)
+        _delete_everything(user, deps)
         send(replies.DELETED)
         return
-    if c in ("deletemydata", "deleteall", "deleteeverything"):
+    if c in ("deletemydata", "deleteall", "deleteeverything", "deleteaccount"):
         repo.ask(uid, "confirm_delete", None)
         send(replies.DELETE_CONFIRM)
         return
-    if c in ("help", "?", "hi", "hello", "namaste"):
+    if c in ("help", "?", "hi", "hello", "namaste", "menu", "start"):
         send(replies.HELP)
         return
-    if c in ("undo", "cancel", "galat", "remove"):
+    if c in ("undo", "cancel", "galat", "remove", "hatao"):
         last = repo.last_expense(uid)
         if not last:
             send(replies.NOTHING_TO_UNDO)
             return
         repo.delete_expense(last.id)
-        send(replies.undone(last.amount_paise, _payee_label(deps, uid, last.payee_id)))
+        name = payee_label(deps, repo.get_payee(last.payee_id)) if last.payee_id else "entry"
+        send(replies.undone(last.amount_paise, name))
         return
-    if c in ("summary", "hisaab", "hisab", "total"):
-        send(_summary(deps, uid))
+    if c in ("summary", "hisaab", "hisab", "total", "report"):
+        send(month_summary(deps, uid))
         return
-    if q and q.kind == "new_payee" and q.ref_id:
+    if c in ("dashboard", "login", "link", "web", "charts"):
+        send(replies.dashboard_link(make_login_link(deps, uid)))
+        return
+    if c in ("export", "download", "csv", "excel"):
+        send(replies.export_link(make_login_link(deps, uid)))
+        return
+    if low.startswith("family") or c in ("join", "ghar", "share"):
+        send(_family(low, user, phone, deps))
+        return
+    is_option = c.isdigit() and 1 <= int(c) <= len(QUESTION_OPTIONS)
+    if q and q.kind == "new_payee" and q.ref_id and (is_option or not looks_like_amount(text)):
         _answer_new_payee(text, q, uid, deps, send)
         return
+    if looks_like_amount(text):
+        send(record_entries(text, msg, user, deps, source="text"))
+        return
     send(replies.HELP)
-
-
-def _payee_label(deps: Deps, uid: str, payee_id: str | None) -> str:
-    p = deps.repo.get_payee(payee_id) if payee_id else None
-    if not p:
-        return "payee"
-    dek = _dek(deps, uid)
-    return crypto.decrypt_field(dek, p.display_name_enc, "payees.display_name") or \
-        crypto.decrypt_field(dek, p.raw_name_enc, "payees.raw_name") or "payee"
 
 
 def _answer_new_payee(text: str, q, uid: str, deps: Deps, send) -> None:
@@ -217,7 +417,7 @@ def _answer_new_payee(text: str, q, uid: str, deps: Deps, send) -> None:
         repo.resolve(q.id)
         send(replies.HELP)
         return
-    dek = _dek(deps, uid)
+    dek = dek_for(deps, uid)
     payee = repo.get_payee(expense.payee_id) if expense.payee_id else None
     raw = crypto.decrypt_field(dek, payee.raw_name_enc, "payees.raw_name") if payee else "this payee"
     if payee:
@@ -230,11 +430,18 @@ def _answer_new_payee(text: str, q, uid: str, deps: Deps, send) -> None:
     send(replies.payee_saved(raw, category, label))
 
 
-def _summary(deps: Deps, uid: str) -> str:
-    now = deps.now()
-    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    end = (start.replace(month=start.month % 12 + 1, year=start.year + (start.month == 12)))
-    rows = deps.repo.month_expenses(uid, start, end)
+def month_bounds(now: datetime, offset: int = 0) -> tuple[datetime, datetime]:
+    y, m = now.year, now.month + offset
+    while m < 1:
+        y, m = y - 1, m + 12
+    while m > 12:
+        y, m = y + 1, m - 12
+    start = datetime(y, m, 1, tzinfo=IST)
+    end = datetime(y + (m == 12), m % 12 + 1, 1, tzinfo=IST)
+    return start, end
+
+
+def totals(rows: list[Expense]) -> tuple[int, int, dict[str, int], int]:
     spent = sum(e.amount_paise for e in rows if e.direction == "debit")
     refunds = sum(e.amount_paise for e in rows if e.direction == "credit" and e.is_refund)
     by_cat: dict[str, int] = defaultdict(int)
@@ -243,6 +450,168 @@ def _summary(deps: Deps, uid: str) -> str:
             by_cat[e.category or "Uncategorised"] += e.amount_paise
         elif e.is_refund:
             by_cat[e.category or "Uncategorised"] -= e.amount_paise
-    ordered = sorted(((k, v) for k, v in by_cat.items() if v > 0), key=lambda kv: -kv[1])
     entries = sum(1 for e in rows if e.direction == "debit")
-    return replies.summary(start.strftime("%B"), spent, refunds, ordered, entries)
+    return spent, refunds, by_cat, entries
+
+
+def month_summary(deps: Deps, uid: str) -> str:
+    start, end = month_bounds(deps.now())
+    spent, refunds, by_cat, entries = totals(deps.repo.month_expenses(uid, start, end))
+    ordered = sorted(((k, v) for k, v in by_cat.items() if v > 0), key=lambda kv: -kv[1])
+    return replies.summary(f"{start.strftime('%B')} so far", spent, refunds, ordered, entries)
+
+
+def make_login_link(deps: Deps, uid: str) -> str:
+    token = secrets.token_urlsafe(32)
+    deps.repo.create_login_link(hashlib.sha256(token.encode()).hexdigest(), uid,
+                                datetime.now(timezone.utc) + LOGIN_TTL)
+    deps.repo.audit(uid, "login_link")
+    return f"{deps.dashboard_url.rstrip('/')}/login?t={token}"
+
+
+def _delete_everything(user: dict, deps: Deps) -> None:
+    uid = user["id"]
+    g = deps.repo.active_group(uid)
+    if g:
+        _leave_group(g, uid, deps)
+    deps.repo.audit(uid, "delete_all")
+    deps.repo.delete_user(uid)
+
+
+# ---------------- family ----------------
+
+def group_name(deps: Deps, g: dict) -> str:
+    try:
+        return crypto.decrypt_field(dek_for(deps, g["created_by"]), g["name_enc"], "groups.name") or "your family"
+    except Exception:  # noqa: BLE001
+        return "your family"
+
+
+def member_label(deps: Deps, member_uid: str, viewer_uid: str) -> str:
+    if member_uid == viewer_uid:
+        return "You"
+    enc = deps.repo.get_phone_enc(member_uid)
+    if enc:
+        try:
+            digits = crypto.decrypt_field(dek_for(deps, member_uid), enc, "users.phone") or ""
+            return f"••{digits[-4:]}"
+        except Exception:  # noqa: BLE001
+            pass
+    return "Member"
+
+
+def _leave_group(g: dict, uid: str, deps: Deps) -> None:
+    repo = deps.repo
+    others = [m["user_id"] for m in repo.group_members(g["id"]) if m["user_id"] != uid]
+    if g.get("created_by") == uid and others:
+        # Hand the group to another member; re-encrypt its name with their key.
+        name = group_name(deps, g)
+        new_owner = others[0]
+        repo.update_group(g["id"], created_by=new_owner,
+                          name_enc=crypto.encrypt_field(dek_for(deps, new_owner), name, "groups.name"))
+    repo.remove_member(g["id"], uid)
+
+
+def _family(low: str, user: dict, phone: str, deps: Deps) -> str:
+    repo = deps.repo
+    uid = user["id"]
+    g = repo.active_group(uid)
+    words = low.split()
+    sub = words[1] if len(words) > 1 and words[0] == "family" else words[0]
+
+    if sub in ("family", "help"):
+        if g:
+            n = len(repo.group_members(g["id"]))
+            return f"You're in *{group_name(deps, g)}* ({n} member{'s' if n != 1 else ''}).\n\n" + replies.FAMILY_HELP
+        return replies.FAMILY_HELP
+
+    if sub == "create":
+        if g:
+            return replies.FAMILY_ALREADY
+        name = " ".join(words[2:]).strip().title()[:40] or "My Family"
+        gid = repo.create_group(crypto.encrypt_field(dek_for(deps, uid), name, "groups.name"), uid)
+        repo.add_member(gid, uid, "owner")
+        repo.audit(uid, "group_create")
+        return replies.family_created(name)
+
+    if sub == "invite":
+        if not g:
+            return replies.FAMILY_NONE
+        if g.get("created_by") != uid:
+            return replies.FAMILY_NOT_OWNER
+        number = normalize_phone(" ".join(words[2:]))
+        if not (11 <= len(number) <= 15):
+            return replies.FAMILY_BAD_NUMBER
+        if number == normalize_phone(phone):
+            return "That's your own number."
+        invitee_hash = crypto.keyed_hash(deps.hmac_key, "phone", number)
+        repo.create_invite(g["id"], invitee_hash, uid)
+        repo.audit(uid, "group_invite")
+        sent = False
+        if repo.get_user_by_phone_hmac(invitee_hash):  # they've talked to Bhejo, so a message can reach them
+            try:
+                deps.messenger.send_text(number, replies.family_invite_message(
+                    f"••{normalize_phone(phone)[-4:]}", group_name(deps, g)))
+                sent = True
+            except Exception as exc:  # noqa: BLE001
+                log.warning("invite message failed: %s", exc.__class__.__name__)
+        return replies.family_invited(sent)
+
+    if sub == "join":
+        inv = repo.pending_invite(phone_hash(deps, phone))
+        if not inv:
+            return replies.FAMILY_NO_INVITE
+        if g:
+            return replies.FAMILY_ALREADY
+        group = repo.get_group(inv["group_id"])
+        if not group:
+            repo.delete_invite(inv["id"])
+            return replies.FAMILY_NO_INVITE
+        repo.add_member(group["id"], uid, "member")
+        repo.delete_invite(inv["id"])
+        repo.audit(uid, "group_join")
+        name = group_name(deps, group)
+        enc = repo.get_phone_enc(group["created_by"])
+        if enc:
+            try:
+                owner_phone = crypto.decrypt_field(dek_for(deps, group["created_by"]), enc, "users.phone")
+                deps.messenger.send_text(owner_phone, replies.family_member_joined(name))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("join notice failed: %s", exc.__class__.__name__)
+        return replies.family_joined(name)
+
+    if not g:
+        return replies.FAMILY_NONE
+    name = group_name(deps, g)
+
+    if sub in ("ghar", "share"):
+        last = repo.last_expense(uid)
+        if not last:
+            return "Nothing to share yet."
+        repo.update_expense(last.id, group_id=g["id"])
+        label = payee_label(deps, repo.get_payee(last.payee_id)) if last.payee_id else "entry"
+        return replies.family_shared(last.amount_paise, label, name)
+
+    if sub == "auto":
+        on = len(words) > 2 and words[2] in ("on", "haan", "yes", "chalu")
+        repo.update_user(uid, auto_share_group_id=g["id"] if on else None)
+        return replies.AUTO_ON if on else replies.AUTO_OFF
+
+    if sub in ("summary", "hisaab", "total"):
+        start, end = month_bounds(deps.now())
+        rows = repo.group_expenses(g["id"], start, end)
+        spent, refunds, by_cat, entries = totals(rows)
+        per: dict[str, int] = {m["user_id"]: 0 for m in repo.group_members(g["id"])}
+        for e in rows:
+            per[e.user_id] = per.get(e.user_id, 0) + (
+                e.amount_paise if e.direction == "debit" else (-e.amount_paise if e.is_refund else 0))
+        by_member = [(member_label(deps, m, uid), v) for m, v in sorted(per.items(), key=lambda kv: -kv[1])]
+        ordered = sorted(((k, v) for k, v in by_cat.items() if v > 0), key=lambda kv: -kv[1])
+        return replies.summary(f"{name} · {start.strftime('%B')} so far", spent, refunds, ordered, entries, by_member)
+
+    if sub == "leave":
+        _leave_group(g, uid, deps)
+        repo.audit(uid, "group_leave")
+        return replies.family_left(name)
+
+    return replies.FAMILY_HELP

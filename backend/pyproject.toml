@@ -11,6 +11,10 @@ dependencies = [
     # (libGL) that Vercel's servers don't have. We swap in the headless build below.
     "rapidocr-onnxruntime>=1.4,<1.5",
     "opencv-python-headless>=4.10",
+    # PDF bills: text extraction, and rendering scanned pages for OCR
+    "pypdf>=5,<6",
+    "pypdfium2>=4.30,<5",
+    "python-multipart>=0.0.9",
 ]
 
 [dependency-groups]

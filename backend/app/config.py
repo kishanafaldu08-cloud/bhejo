@@ -59,7 +59,7 @@ def get_settings() -> Settings:
         groq_api_key=e("GROQ_API_KEY", ""),
         supabase_url=e("SUPABASE_URL", ""),
         supabase_service_role_key=e("SUPABASE_SECRET_KEY", "") or e("SUPABASE_SERVICE_ROLE_KEY", ""),
-        dashboard_url=e("DASHBOARD_URL", "http://localhost:3000"),
+        dashboard_url=e("DASHBOARD_URL", ""),
         max_inputs_per_day=int(e("MAX_INPUTS_PER_DAY", "60")),
         max_media_bytes=int(e("MAX_MEDIA_BYTES", str(5 * 1024 * 1024))),
     )

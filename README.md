@@ -3,22 +3,44 @@
 Forward a UPI screenshot, bill or voice note on WhatsApp and Bhejo logs the expense.
 *Bas forward karo, hisaab ho gaya.*
 
-## What works now (week 1)
+## What works
 
-- WhatsApp webhook (Kapso) with signature check and retry-safe idempotency
-- Consent message on first contact; nothing is stored before the user says *yes*
-- Screenshot reading for **Google Pay, CRED and Paytm** (OCR on CPU, about 1.3 s per image)
-  - Paid vs received: refunds reduce spending, other incoming money is not counted as spending
-  - Amount cross-checks (Google Pay's "Payment of ₹X completed" card, Paytm's amount in words)
-  - Duplicate detection by UPI reference, or amount + payee + minute when the reference isn't visible
-- Automatic categories for shops and billers; "Who is this?" for people, remembered per UPI ID
-- Commands: `summary`, `undo`, `delete my data` (with confirmation), `help`
-- Per-user encryption: each user has their own AES-256 key, wrapped by a master key;
-  phone numbers, payee names and notes are encrypted; UTRs and UPI IDs are stored only as keyed hashes
-- Daily input limit per user
+**On WhatsApp**
+- UPI screenshots: Google Pay, CRED, Paytm (OCR on the server). Paid vs received; refunds reduce spending.
+- PDF bills and invoices (text PDFs directly, scanned PDFs through OCR).
+- Typed entries in Hinglish: `50 chai, 300 petrol`, `kal 200 doodh`, `teen sau bees ka auto`, `2k kiraya`.
+- Voice notes: Kapso's transcript or Groq Whisper; words without an amount become a note on the
+  expense logged in the last 10 minutes ("ye mummy ki dawai thi").
+- Gemini fallback (optional) for screenshots, bills and sentences the rules can't read. It only
+  ever receives masked text: UPI IDs, phone, account and reference numbers are removed first.
+- Duplicate detection, automatic categories, "Who is this?" for people (remembered per UPI ID or label).
+- Commands: `summary`, `undo`, `dashboard`, `export`, `help`, `delete my data` (with confirmation).
+- Family: `family create`, `family invite +91…`, `join`, `ghar` (share last), `family auto on/off`,
+  `family summary`, `family leave`. Expenses stay private unless shared.
 
-Coming next: Gemini fallback for unreadable screenshots, PhonePe parser, voice notes (week 2),
-dashboard (week 3), family groups and PDF bills (week 4).
+**Web dashboard** (same backend, `/app`)
+- Sign-in by a one-time WhatsApp link (10 minutes, single use, needs a button press so link
+  previews can't spend it); signed session cookie for 7 days.
+- Month view: totals, comparison with last month, categories, "needs your answer", full list with
+  category change (remembered for that payee), share/unshare, delete; family view; CSV export.
+- Strict security headers, every value HTML-escaped, own-origin check on every form post,
+  CSV formula injection blocked.
+
+**Security**
+- Per-user AES-256-GCM keys wrapped by a master key; phone numbers, payee names, notes and group
+  names encrypted; UTRs, UPI IDs and phone numbers stored only as keyed hashes.
+- Media is processed in memory and never stored. Logs carry ids and error types only.
+
+## Environment variables
+
+See `.env.example`. Optional: `GEMINI_API_KEY` (fallback reading), `GROQ_API_KEY` (voice notes when
+Kapso gives no transcript), `DASHBOARD_URL` (defaults to the Vercel production address).
+
+## Live self-test
+
+`GET /internal/selftest` runs the whole pipeline against the real database with two throwaway users
+and deletes them afterwards. It answers only on a deployment's own URL (behind Vercel login), never
+on the public address.
 
 ## Layout
 
